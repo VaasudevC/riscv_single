@@ -1,0 +1,7 @@
+*.vcd
+*.elf
+riscv_sim
+riscv_axi_tb
+riscv_axi_tb_3x3
+riscv_uart_tb
+/tmp/

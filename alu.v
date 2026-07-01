@@ -21,6 +21,13 @@ module alu (
             4'b0110: result = a << b[4:0];                      // SLL
             4'b0111: result = a >> b[4:0];                      // SRL (logical)
             4'b1000: result = $signed(a) >>> b[4:0];            // SRA (arithmetic)
+            // ── M-extension ──────────────────────────────────────
+    4'b1001: result = a * b;                              // MUL
+    4'b1010: result = ($signed(a) * $signed(b)) >> 32;   // MULH (upper 32 bits)
+    4'b1011: result = (b == 0) ? 32'hFFFFFFFF            // DIV (div-by-zero → -1)
+                               : $signed(a) / $signed(b);
+    4'b1100: result = (b == 0) ? a                       // REM (div-by-zero → a)
+                               : $signed(a) % $signed(b);
             default: result = 32'b0;
         endcase
     end

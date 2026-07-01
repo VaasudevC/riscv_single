@@ -48,9 +48,15 @@ module riscv_top (
     wire is_r_type = (opcode == 7'b0110011);
     wire is_sub    = is_r_type && (funct7[5] == 1'b1) && (funct3 == 3'b000);
     wire is_sra    = (funct7[5] == 1'b1) && (funct3 == 3'b101);
+    wire is_m_type = (funct7 == 7'b0000001) && is_r_type;
     assign alu_ctrl =
         (alu_op == 2'b00) ? 4'b0000 :        // ADD (LOAD/STORE address)
         (alu_op == 2'b01) ? 4'b0001 :        // SUB (BRANCH comparison)
+        // ── M-extension ──────────────────────
+    (is_m_type && funct3==3'b000) ? 4'b1001 : // MUL
+    (is_m_type && funct3==3'b001) ? 4'b1010 : // MULH
+    (is_m_type && funct3==3'b100) ? 4'b1011 : // DIV
+    (is_m_type && funct3==3'b110) ? 4'b1100 : // REM
         (funct3 == 3'b000 && is_sub) ? 4'b0001 :  // SUB  (R-type only)
         (funct3 == 3'b000)           ? 4'b0000 :  // ADD
         (funct3 == 3'b001)           ? 4'b0110 :  // SLL / SLLI

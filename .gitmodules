@@ -1,0 +1,6 @@
+[submodule "external/verilog-axi"]
+	path = external/verilog-axi
+	url = https://github.com/alexforencich/verilog-axi.git
+[submodule "external/verilog-uart"]
+	path = external/verilog-uart
+	url = https://github.com/alexforencich/verilog-uart.git
