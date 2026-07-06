@@ -5,3 +5,6 @@ riscv_axi_tb
 riscv_axi_tb_3x3
 riscv_uart_tb
 /tmp/
+obj_dir_axi/
+obj_dir_uart/
+obj_dir_jtag/

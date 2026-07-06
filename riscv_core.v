@@ -8,6 +8,22 @@
  *   - core_stall input freezes the PC (and therefore the whole pipeline)
  *     while an AXI transaction is in flight.
  *   - Instruction fetch still uses the combinatorial instruction_mem ROM.
+ *   - halt_req input freezes the PC for debug halt (architecture doc
+ *     section 2's Debug_Halt | SBA_Master_Halt OR-gate, computed in
+ *     riscv_axi_system.v, NOT here — this port only ever sees the
+ *     already-combined result). core_halted is the two-way handshake back:
+ *     registered one cycle behind halt_req, so its assertion confirms the
+ *     PC-freeze in the same always block below has actually taken effect
+ *     on this clock edge, not just that a halt was requested.
+ *
+ *     halt_req and core_stall are kept on deliberately separate ports and
+ *     never combined upstream of this module — core_stall is a bus-busy
+ *     signal from the crossbar/bridges, halt_req is a debug-only signal
+ *     from the DTM/SBA path, and the two must never be conflated per the
+ *     architecture doc's explicit constraint. Internally, both freeze the
+ *     PC (either one stopping execution is correct), but that OR is formed
+ *     only in the pc-update always block below, not by merging the wires
+ *     themselves.
  */
 module riscv_core (
     input  wire        clk,
@@ -26,8 +42,15 @@ module riscv_core (
     output wire [2:0]  core_funct3,      // funct3 for wstrb/byte-lane selection
 
     // Combined stall from top level: if_stall | mem_stall
-    input  wire        core_stall        // 1 → hold PC and suppress reg write
+    input  wire        core_stall,       // 1 → hold PC and suppress reg write
+
+    // Debug halt handshake (architecture doc section 2)
+    input  wire        halt_req,         // 1 → hold PC for debug (Debug_Halt | SBA_Master_Halt)
+    output reg         core_halted       // 1 → PC-freeze confirmed in effect
 );
+/* verilator public_module */
+// Prevents Verilator from inlining this module away, so the C++ harnesses
+// can reach `top->cpu->rf->registers[n]`. No effect on any other tool.
 
     // Program Counter
     reg  [31:0] pc;
@@ -151,10 +174,20 @@ module riscv_core (
 
     assign pc_next = (branch && branch_taken) ? branch_target : pc_plus_4;
 
-    // PC: frozen when core_stall is asserted
+    // PC: frozen when core_stall (bus busy) OR halt_req (debug halt) is
+    // asserted — the OR happens here, once, rather than by merging the two
+    // wires anywhere upstream (see module header comment).
     always @(posedge clk or posedge reset) begin
-        if (reset)        pc <= 32'b0;
-        else if (!core_stall) pc <= pc_next;
+        if (reset) begin
+            pc          <= 32'b0;
+            core_halted <= 1'b0;
+        end else begin
+            if (!core_stall && !halt_req) pc <= pc_next;
+            // core_halted is delayed one cycle behind halt_req: by the time
+            // it asserts, the `if` above has already had a chance to act on
+            // halt_req this same edge, so the PC is guaranteed frozen.
+            core_halted <= halt_req;
+        end
     end
 
     // External interfaces
@@ -177,9 +210,10 @@ module riscv_core (
 
     register_file rf (
         .clk        (clk),
-        // Suppress writes while the pipeline is stalled: the same instruction
-        // keeps presenting reg_write=1, but the loaded value isn't valid yet.
-        .reg_write  (reg_write & !core_stall),
+        // Suppress writes while the pipeline is stalled (bus busy) or the
+        // debugger has halted the core: the same instruction keeps
+        // presenting reg_write=1, but the loaded value isn't valid yet.
+        .reg_write  (reg_write & !core_stall & !halt_req),
         .rs1        (rs1),
         .rs2        (rs2),
         .rd         (rd),

@@ -10,9 +10,16 @@ module register_file (
     output wire [31:0] read_data1,  // data from rs1
     output wire [31:0] read_data2   // data from rs2
 );
+/* verilator public_module */
+// Prevents Verilator from inlining this module away, so the C++ harnesses
+// can reach `top->cpu->rf->registers[n]`. No effect on any other tool.
 
     // 32 registers, each 32 bits wide
-    reg [31:0] registers [31:0];
+    // `verilator public` exposes this to C++ testbench harnesses for
+    // result-checking (mirrors the existing iverilog testbenches' Verilog
+    // hierarchical reference dut.cpu.rf.registers[n]); no effect on any
+    // other tool.
+    reg [31:0] registers [31:0] /* verilator public */;
 
     // x0 is hardwired to zero in RISC-V — initialize all to 0
     integer i;

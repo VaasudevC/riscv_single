@@ -2,43 +2,84 @@
 `timescale 1ns/1ps
 
 /*
- * riscv_axi_system — 3×3 AXI4-Lite SoC.
+ * riscv_axi_system — two-tier AXI4-Lite SoC with real JTAG debug.
  *
  * Block diagram:
  *
  *   ┌──────────────┐        ┌──────────────────────────┐
- *   │  riscv_core  │        │  axil_crossbar_wrap_3x3  │
+ *   │  riscv_core  │        │  axil_crossbar_wrap_3x3  │  (Tier 1 — memory)
  *   │              │ IF AXI │                          │ m00 │ IMEM axil_ram
  *   │  if_addr ────┼──────► │ s00 (IF bridge)          ├────►│ 0x0000_0000 64KB
  *   │  if_instr ◄──┼────────┤                          │
  *   │              │        │                          │ m01 │ DMEM axil_ram
  *   │  mem_*  ─────┼──────► │ s01 (MEM bridge)         ├────►│ 0x0001_0000 64KB
  *   │              │        │                          │
- *   │  core_stall◄─┼──────  │ s02 (JTAG DTM stub)     │ m02 │ uart_axil
- *   └──────────────┘        │      (passive)           ├────►│ 0x1000_0000 256B
- *                           └──────────────────────────┘
+ *   │ halt_req◄────┼───┐    │ s02 (jtag_dtm SBA bridge)│ m02 │ peripheral-bridge
+ *   │ core_halted──┼─┐ │    │      (real DTM master)   ├────►│ window (pass-through,
+ *   └──────────────┘ │ │    └──────────────────────────┘      no separate module —
+ *                     │ │                                     same AXI4-Lite on
+ *                     │ │    ┌──────────────────────────┐     both sides)
+ *                     │ └────┤  jtag_dtm                │           │
+ *                     │      │  (dmi_jtag+dm_csrs+dm_sba │           ▼
+ *                     └──────┤   +sba_axil_bridge)       │  ┌──────────────────────┐
+ *                            │  TCK/TMS/TDI/TDO/TRST     │  │ axil_crossbar_wrap_1x2│ (Tier 2 — peripheral)
+ *                            └──────────────────────────┘  │ s00                    │
+ *                                                           │            m00 │ uart_axil
+ *                                                           │           ├────►│ 0x1000_0000 256B
+ *                                                           │            m01 │ plic
+ *                                                           │           └────►│ 0x1000_1000 4KB
+ *                                                           └────────────────┘
  *
  * Address map:
- *   0x0000_0000 – 0x0000_FFFF   64 KB  IMEM  (instruction fetch)
- *   0x0001_0000 – 0x0001_FFFF   64 KB  DMEM  (data load/store)
- *   0x1000_0000 – 0x1000_00FF  256 B   UART  (AXI4-Lite UART)
+ *   0x0000_0000 – 0x0000_FFFF   64 KB  IMEM  (instruction fetch)      — Tier 1
+ *   0x0001_0000 – 0x0001_FFFF   64 KB  DMEM  (data load/store)        — Tier 1
+ *   0x1000_0000 – 0x1000_00FF  256 B   UART  (AXI4-Lite UART)         — Tier 2
+ *   0x1000_1000 – 0x1000_1FFF  4 KB    PLIC  (interrupt controller)   — Tier 2
  *
- * Stall logic:
- *   core_stall = if_stall | mem_stall
- *   The PC (and reg-file writes) are frozen while either bridge is busy.
+ * Stall vs. halt — kept on separate wires throughout, never merged
+ * upstream of riscv_core.v (architecture doc section 2's explicit
+ * constraint):
+ *   core_stall = if_stall | mem_stall           — bus-busy, from the crossbar side
+ *   halt_req   = Debug_Halt | SBA_Master_Halt   — debug-only, from the DTM/SBA side
+ * Both freeze the PC (the OR of the two is formed only inside
+ * riscv_core.v's own pc-update always block), but neither the crossbar nor
+ * any bridge ever sees or generates the other's signal.
+ *
+ * jtag_dtm_stub.v is no longer instantiated here but is kept, untouched,
+ * elsewhere in the repo — see riscv_single_phase3_architecture.md's
+ * "Known Deviations" section for the rollback path (this is the one
+ * instantiation block to revert to fall back to the passive stub).
  */
 module riscv_axi_system (
     input  wire clk,
     input  wire reset,
     output wire uart_txd,
-    input  wire uart_rxd
+    input  wire uart_rxd,
+
+    // 5-wire JTAG (off-chip, to OpenOCD/probe) — jtag_dtm_stub.v exposed
+    // none of these (it was a passive AXI-only placeholder); the real DTM
+    // needs the actual TAP pins threaded up to the chip boundary.
+    input  wire tck_i,
+    input  wire tms_i,
+    input  wire trst_ni,
+    input  wire td_i,
+    output wire td_o,
+    output wire tdo_oe_o
 );
 
     // ──────────────────────────────────────────────────────────────────────
-    // Stall wires
+    // Stall wires (bus-busy only — see header comment on the stall/halt split)
     // ──────────────────────────────────────────────────────────────────────
     wire if_stall, mem_stall;
     wire core_stall = if_stall | mem_stall;
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Debug halt wires (architecture doc section 2)
+    // ──────────────────────────────────────────────────────────────────────
+    wire debug_halt;        // from jtag_dtm: DMI haltreq
+    wire sba_master_halt;   // from jtag_dtm: SBA transaction in flight
+    wire halt_req = debug_halt | sba_master_halt;
+    wire core_halted;       // looped back from riscv_core.v into jtag_dtm
 
     // ──────────────────────────────────────────────────────────────────────
     // MEM-request gating
@@ -88,7 +129,7 @@ module riscv_axi_system (
     wire        s01_rvalid,  s01_rready;
 
     // ──────────────────────────────────────────────────────────────────────
-    // s02  JTAG stub ↔ crossbar
+    // s02  jtag_dtm (real DTM's SBA master) ↔ crossbar
     // ──────────────────────────────────────────────────────────────────────
     wire [31:0] s02_awaddr, s02_araddr, s02_wdata, s02_rdata;
     wire [3:0]  s02_wstrb;
@@ -130,7 +171,10 @@ module riscv_axi_system (
     wire        m01_rvalid,  m01_rready;
 
     // ──────────────────────────────────────────────────────────────────────
-    // m02  crossbar ↔ UART
+    // m02  crossbar ↔ peripheral-bridge window (Tier 1 → Tier 2 pass-through)
+    //
+    // No separate bridge module: m02 is already AXI4-Lite with the same
+    // widths as Tier 2's s00, so the wires below connect straight through.
     // ──────────────────────────────────────────────────────────────────────
     wire [31:0] m02_awaddr, m02_araddr, m02_wdata, m02_rdata;
     wire [3:0]  m02_wstrb;
@@ -142,6 +186,33 @@ module riscv_axi_system (
     wire        m02_arvalid, m02_arready;
     wire [1:0]  m02_rresp;
     wire        m02_rvalid,  m02_rready;
+
+    // ──────────────────────────────────────────────────────────────────────
+    // Tier 2 — p_m00 (UART), p_m01 (PLIC)
+    // ──────────────────────────────────────────────────────────────────────
+    wire [31:0] p_m00_awaddr, p_m00_araddr, p_m00_wdata, p_m00_rdata;
+    wire [3:0]  p_m00_wstrb;
+    wire [2:0]  p_m00_awprot, p_m00_arprot;
+    wire        p_m00_awvalid, p_m00_awready;
+    wire        p_m00_wvalid,  p_m00_wready;
+    wire [1:0]  p_m00_bresp;
+    wire        p_m00_bvalid,  p_m00_bready;
+    wire        p_m00_arvalid, p_m00_arready;
+    wire [1:0]  p_m00_rresp;
+    wire        p_m00_rvalid,  p_m00_rready;
+
+    wire [31:0] p_m01_awaddr, p_m01_araddr, p_m01_wdata, p_m01_rdata;
+    wire [3:0]  p_m01_wstrb;
+    wire [2:0]  p_m01_awprot, p_m01_arprot;
+    wire        p_m01_awvalid, p_m01_awready;
+    wire        p_m01_wvalid,  p_m01_wready;
+    wire [1:0]  p_m01_bresp;
+    wire        p_m01_bvalid,  p_m01_bready;
+    wire        p_m01_arvalid, p_m01_arready;
+    wire [1:0]  p_m01_rresp;
+    wire        p_m01_rvalid,  p_m01_rready;
+
+    wire uart_irq;
 
     // ======================================================================
     // Instances
@@ -159,7 +230,9 @@ module riscv_axi_system (
         .core_write_data (mem_write_data),
         .core_read_data  (mem_read_data),
         .core_funct3     (mem_funct3),
-        .core_stall      (core_stall)
+        .core_stall      (core_stall),
+        .halt_req        (halt_req),
+        .core_halted     (core_halted)
     );
 
     // ── Instruction-fetch AXI bridge (s00, read-only) ─────────────────────
@@ -209,32 +282,47 @@ module riscv_axi_system (
         .rready          (s01_rready)
     );
 
-    // ── JTAG DTM stub (s02) ────────────────────────────────────────────────
-    jtag_dtm_stub jtag (
-        .clk            (clk),
-        .rst            (reset),
-        .m_axil_awaddr  (s02_awaddr),
-        .m_axil_awprot  (s02_awprot),
-        .m_axil_awvalid (s02_awvalid),
-        .m_axil_awready (s02_awready),
-        .m_axil_wdata   (s02_wdata),
-        .m_axil_wstrb   (s02_wstrb),
-        .m_axil_wvalid  (s02_wvalid),
-        .m_axil_wready  (s02_wready),
-        .m_axil_bresp   (s02_bresp),
-        .m_axil_bvalid  (s02_bvalid),
-        .m_axil_bready  (s02_bready),
-        .m_axil_araddr  (s02_araddr),
-        .m_axil_arprot  (s02_arprot),
-        .m_axil_arvalid (s02_arvalid),
-        .m_axil_arready (s02_arready),
-        .m_axil_rdata   (s02_rdata),
-        .m_axil_rresp   (s02_rresp),
-        .m_axil_rvalid  (s02_rvalid),
-        .m_axil_rready  (s02_rready)
+    // ── Real JTAG DTM (s02) ─────────────────────────────────────────────────
+    // Replaces jtag_dtm_stub.v. See jtag_dtm.v's header for what's adapted
+    // from references/ vs. hand-written glue, and the architecture doc's
+    // "Known Deviations" section for the simplified halt scheme.
+    jtag_dtm jtag (
+        .clk                (clk),
+        .reset              (reset),
+
+        .tck_i              (tck_i),
+        .tms_i              (tms_i),
+        .trst_ni            (trst_ni),
+        .td_i               (td_i),
+        .td_o               (td_o),
+        .tdo_oe_o           (tdo_oe_o),
+
+        .debug_halt_o       (debug_halt),
+        .sba_master_halt_o  (sba_master_halt),
+        .core_halted_i      (core_halted),
+
+        .m_axil_awaddr      (s02_awaddr),
+        .m_axil_awprot      (s02_awprot),
+        .m_axil_awvalid     (s02_awvalid),
+        .m_axil_awready     (s02_awready),
+        .m_axil_wdata       (s02_wdata),
+        .m_axil_wstrb       (s02_wstrb),
+        .m_axil_wvalid      (s02_wvalid),
+        .m_axil_wready      (s02_wready),
+        .m_axil_bresp       (s02_bresp),
+        .m_axil_bvalid      (s02_bvalid),
+        .m_axil_bready      (s02_bready),
+        .m_axil_araddr      (s02_araddr),
+        .m_axil_arprot      (s02_arprot),
+        .m_axil_arvalid     (s02_arvalid),
+        .m_axil_arready     (s02_arready),
+        .m_axil_rdata       (s02_rdata),
+        .m_axil_rresp       (s02_rresp),
+        .m_axil_rvalid      (s02_rvalid),
+        .m_axil_rready      (s02_rready)
     );
 
-    // ── 3×3 AXI4-Lite crossbar ─────────────────────────────────────────────
+    // ── Tier 1: 3×3 AXI4-Lite crossbar (memory domain) ─────────────────────
     axil_crossbar_wrap_3x3 #(
         .DATA_WIDTH       (32),
         .ADDR_WIDTH       (32),
@@ -245,9 +333,10 @@ module riscv_axi_system (
         // m01 = DMEM:  0x0001_0000, 64 KB (2^16 B)
         .M01_BASE_ADDR    (32'h0001_0000),
         .M01_ADDR_WIDTH   (32'd16),
-        // m02 = UART:  0x1000_0000, 256 B (2^8 B)
+        // m02 = peripheral-bridge window: 0x1000_0000, big enough to cover
+        // both Tier-2 slaves (UART @ +0x0, PLIC @ +0x1000)
         .M02_BASE_ADDR    (32'h1000_0000),
-        .M02_ADDR_WIDTH   (32'd8)
+        .M02_ADDR_WIDTH   (32'd13)
     ) xbar (
         .clk  (clk),
         .rst  (reset),
@@ -294,7 +383,7 @@ module riscv_axi_system (
         .s01_axil_rvalid  (s01_rvalid),
         .s01_axil_rready  (s01_rready),
 
-        // s02 — JTAG stub
+        // s02 — jtag_dtm's SBA-AXI bridge
         .s02_axil_awaddr  (s02_awaddr),
         .s02_axil_awprot  (s02_awprot),
         .s02_axil_awvalid (s02_awvalid),
@@ -357,7 +446,7 @@ module riscv_axi_system (
         .m01_axil_rvalid  (m01_rvalid),
         .m01_axil_rready  (m01_rready),
 
-        // m02 — UART
+        // m02 — peripheral-bridge window (feeds Tier 2, pass-through wires)
         .m02_axil_awaddr  (m02_awaddr),
         .m02_axil_awprot  (m02_awprot),
         .m02_axil_awvalid (m02_awvalid),
@@ -439,34 +528,148 @@ module riscv_axi_system (
         .s_axil_rready  (m01_rready)
     );
 
-    // ── UART — AXI4-Lite UART slave (m02) ─────────────────────────────────
+    // ── Tier 2: 1×2 AXI4-Lite crossbar (peripheral domain) ─────────────────
+    // s00 fed directly by Tier 1's m02 (pass-through wires, no bridge
+    // module — see m02 wire block comment above).
+    axil_crossbar_wrap_1x2 #(
+        .DATA_WIDTH     (32),
+        .ADDR_WIDTH     (32),
+        .M_REGIONS      (1),
+        // m00 = UART: 0x1000_0000, 256 B (2^8 B)
+        .M00_BASE_ADDR  (32'h1000_0000),
+        .M00_ADDR_WIDTH (32'd8),
+        // m01 = PLIC: 0x1000_1000, 4 KB (2^12 B)
+        .M01_BASE_ADDR  (32'h1000_1000),
+        .M01_ADDR_WIDTH (32'd12)
+    ) periph_xbar (
+        .clk (clk),
+        .rst (reset),
+
+        // s00 — from Tier 1's m02
+        .s00_axil_awaddr  (m02_awaddr),
+        .s00_axil_awprot  (m02_awprot),
+        .s00_axil_awvalid (m02_awvalid),
+        .s00_axil_awready (m02_awready),
+        .s00_axil_wdata   (m02_wdata),
+        .s00_axil_wstrb   (m02_wstrb),
+        .s00_axil_wvalid  (m02_wvalid),
+        .s00_axil_wready  (m02_wready),
+        .s00_axil_bresp   (m02_bresp),
+        .s00_axil_bvalid  (m02_bvalid),
+        .s00_axil_bready  (m02_bready),
+        .s00_axil_araddr  (m02_araddr),
+        .s00_axil_arprot  (m02_arprot),
+        .s00_axil_arvalid (m02_arvalid),
+        .s00_axil_arready (m02_arready),
+        .s00_axil_rdata   (m02_rdata),
+        .s00_axil_rresp   (m02_rresp),
+        .s00_axil_rvalid  (m02_rvalid),
+        .s00_axil_rready  (m02_rready),
+
+        // m00 — UART
+        .m00_axil_awaddr  (p_m00_awaddr),
+        .m00_axil_awprot  (p_m00_awprot),
+        .m00_axil_awvalid (p_m00_awvalid),
+        .m00_axil_awready (p_m00_awready),
+        .m00_axil_wdata   (p_m00_wdata),
+        .m00_axil_wstrb   (p_m00_wstrb),
+        .m00_axil_wvalid  (p_m00_wvalid),
+        .m00_axil_wready  (p_m00_wready),
+        .m00_axil_bresp   (p_m00_bresp),
+        .m00_axil_bvalid  (p_m00_bvalid),
+        .m00_axil_bready  (p_m00_bready),
+        .m00_axil_araddr  (p_m00_araddr),
+        .m00_axil_arprot  (p_m00_arprot),
+        .m00_axil_arvalid (p_m00_arvalid),
+        .m00_axil_arready (p_m00_arready),
+        .m00_axil_rdata   (p_m00_rdata),
+        .m00_axil_rresp   (p_m00_rresp),
+        .m00_axil_rvalid  (p_m00_rvalid),
+        .m00_axil_rready  (p_m00_rready),
+
+        // m01 — PLIC
+        .m01_axil_awaddr  (p_m01_awaddr),
+        .m01_axil_awprot  (p_m01_awprot),
+        .m01_axil_awvalid (p_m01_awvalid),
+        .m01_axil_awready (p_m01_awready),
+        .m01_axil_wdata   (p_m01_wdata),
+        .m01_axil_wstrb   (p_m01_wstrb),
+        .m01_axil_wvalid  (p_m01_wvalid),
+        .m01_axil_wready  (p_m01_wready),
+        .m01_axil_bresp   (p_m01_bresp),
+        .m01_axil_bvalid  (p_m01_bvalid),
+        .m01_axil_bready  (p_m01_bready),
+        .m01_axil_araddr  (p_m01_araddr),
+        .m01_axil_arprot  (p_m01_arprot),
+        .m01_axil_arvalid (p_m01_arvalid),
+        .m01_axil_arready (p_m01_arready),
+        .m01_axil_rdata   (p_m01_rdata),
+        .m01_axil_rresp   (p_m01_rresp),
+        .m01_axil_rvalid  (p_m01_rvalid),
+        .m01_axil_rready  (p_m01_rready)
+    );
+
+    // ── UART — AXI4-Lite UART slave (Tier 2, m00) ──────────────────────────
     uart_axil #(
         .DATA_WIDTH    (32),
         .ADDR_WIDTH    (8)
     ) uart0 (
         .clk            (clk),
         .rst            (reset),
-        .s_axil_awaddr  (m02_awaddr[7:0]),
-        .s_axil_awprot  (m02_awprot),
-        .s_axil_awvalid (m02_awvalid),
-        .s_axil_awready (m02_awready),
-        .s_axil_wdata   (m02_wdata),
-        .s_axil_wstrb   (m02_wstrb),
-        .s_axil_wvalid  (m02_wvalid),
-        .s_axil_wready  (m02_wready),
-        .s_axil_bresp   (m02_bresp),
-        .s_axil_bvalid  (m02_bvalid),
-        .s_axil_bready  (m02_bready),
-        .s_axil_araddr  (m02_araddr[7:0]),
-        .s_axil_arprot  (m02_arprot),
-        .s_axil_arvalid (m02_arvalid),
-        .s_axil_arready (m02_arready),
-        .s_axil_rdata   (m02_rdata),
-        .s_axil_rresp   (m02_rresp),
-        .s_axil_rvalid  (m02_rvalid),
-        .s_axil_rready  (m02_rready),
+        .s_axil_awaddr  (p_m00_awaddr[7:0]),
+        .s_axil_awprot  (p_m00_awprot),
+        .s_axil_awvalid (p_m00_awvalid),
+        .s_axil_awready (p_m00_awready),
+        .s_axil_wdata   (p_m00_wdata),
+        .s_axil_wstrb   (p_m00_wstrb),
+        .s_axil_wvalid  (p_m00_wvalid),
+        .s_axil_wready  (p_m00_wready),
+        .s_axil_bresp   (p_m00_bresp),
+        .s_axil_bvalid  (p_m00_bvalid),
+        .s_axil_bready  (p_m00_bready),
+        .s_axil_araddr  (p_m00_araddr[7:0]),
+        .s_axil_arprot  (p_m00_arprot),
+        .s_axil_arvalid (p_m00_arvalid),
+        .s_axil_arready (p_m00_arready),
+        .s_axil_rdata   (p_m00_rdata),
+        .s_axil_rresp   (p_m00_rresp),
+        .s_axil_rvalid  (p_m00_rvalid),
+        .s_axil_rready  (p_m00_rready),
         .rxd            (uart_rxd),
-        .txd            (uart_txd)
+        .txd            (uart_txd),
+        .irq            (uart_irq)
+    );
+
+    // ── PLIC — AXI4-Lite interrupt controller (Tier 2, m01) ────────────────
+    // irq_o is not consumed yet — riscv_core.v has no interrupt input; see
+    // plic.v's header and the architecture doc's deferred items.
+    plic #(
+        .DATA_WIDTH (32),
+        .ADDR_WIDTH (8)
+    ) plic0 (
+        .clk            (clk),
+        .rst            (reset),
+        .s_axil_awaddr  (p_m01_awaddr[7:0]),
+        .s_axil_awprot  (p_m01_awprot),
+        .s_axil_awvalid (p_m01_awvalid),
+        .s_axil_awready (p_m01_awready),
+        .s_axil_wdata   (p_m01_wdata),
+        .s_axil_wstrb   (p_m01_wstrb),
+        .s_axil_wvalid  (p_m01_wvalid),
+        .s_axil_wready  (p_m01_wready),
+        .s_axil_bresp   (p_m01_bresp),
+        .s_axil_bvalid  (p_m01_bvalid),
+        .s_axil_bready  (p_m01_bready),
+        .s_axil_araddr  (p_m01_araddr[7:0]),
+        .s_axil_arprot  (p_m01_arprot),
+        .s_axil_arvalid (p_m01_arvalid),
+        .s_axil_arready (p_m01_arready),
+        .s_axil_rdata   (p_m01_rdata),
+        .s_axil_rresp   (p_m01_rresp),
+        .s_axil_rvalid  (p_m01_rvalid),
+        .s_axil_rready  (p_m01_rready),
+        .intr_src_1     (uart_irq),
+        .irq_o          ()   // not consumed this pass
     );
 
 endmodule

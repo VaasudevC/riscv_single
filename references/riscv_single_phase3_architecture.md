@@ -1,0 +1,295 @@
+# Phase 3 Architecture Plan — `riscv_single`
+
+## 0. Where the repo actually stands right now
+
+Reading the repo top to bottom:
+
+- **Phase 1** (`riscv_top.v`, `alu.v`, `control_unit.v`, `register_file.v`, `instruction_mem.v`, `data_mem.v`) is a single-cycle RV32I core with IMEM/DMEM wired *directly* to the core, no bus at all. This is the "known-good ISA" reference — keep it as the golden model for instruction-level regression, but it is not the target architecture anymore.
+- **Phase 2** (`README_p2.md`, `riscv_axi_system.v`) is the current head of the design:
+  - `riscv_core.v` — the core, modified to expose an IF port and a MEM port instead of raw memory wires.
+  - `axil_crossbar_wrap_3x3.v` — a **flat 3×3** AXI4-Lite crossbar (3 masters in, 3 slaves out), generated with `axil_crossbar_wrap.py -p 3 3`.
+  - Masters on the crossbar: **s00** = `axi_if_bridge.v` (instruction fetch, read-only), **s01** = `axi_master_bridge.v` (data load/store), **s02** = `jtag_dtm_stub.v` (currently a **passive placeholder**, not a real DTM).
+  - Slaves on the crossbar: **m00** = IMEM (`axil_ram` @ `0x0000_0000`, 64 KB), **m01** = DMEM (`axil_ram` @ `0x0001_0000`, 64 KB), **m02** = UART (`uart_axil.v` @ `0x1000_0000`, 256 B).
+  - Stalling today is done with `core_stall = if_stall | mem_stall`, generated inside `riscv_axi_system.v` by watching the IF and MEM bridge FSMs — **not** inside the crossbar.
+  - Programs are loaded today via `$readmemh` reading `program.hex` / `uart_program.hex` straight into the RAM models — this is the "simulation-only file injection" the notes say to deprecate.
+  - The repo's own "What's next" section already flags exactly two of the five items you were given: replacing `jtag_dtm_stub.v` with a real DTM, and adding a PLIC/CLINT on a fourth slave port. So the teacher's notes are literally the Phase 3 roadmap the repo already anticipated — good sign that your mental model is on the right track.
+
+So: **the 3×3 crossbar and the UART are "good" (per the first tranche of notes) and don't need to be re-architected in their internals.** What's missing is (a) a real DTM instead of the stub, (b) the chip-boundary/pin definition, (c) halt logic, (d) breaking the flat 3×3 into a two-tier hierarchy, and (e) a PLIC. Below is the gap analysis against each of the five numbered items, then a concrete file-level plan.
+
+---
+
+## 1. Understanding the first tranche of notes (bus topology, in plain terms)
+
+Restating what your teacher said, mapped onto your actual module names:
+
+- IMEM and DMEM are only ever touched by the CPU core (fetch and load/store) — no other agent should be a master into memory in normal operation. That matches `axi_if_bridge.v` (s00) and `axi_master_bridge.v` (s01) today.
+- "IMEM and DMEM need to be on a separate interconnect between core and DTM, because they belong to the same address space that the PC handles, along with all peripherals" — this is the instruction to **split the flat 3×3 into two crossbars**: a fast one that only has memory on it, and a slower one for everything else, rather than putting IMEM, DMEM, and UART all as flat siblings on one crossbar (which is what `axil_crossbar_wrap_3x3.v` currently does).
+- "1 is the core, 2 is the DTM" — there are exactly **two bus masters that matter architecturally**: the core (which itself fans out into an instruction-fetch port and a data port — that's an implementation detail, not a third architectural master) and the DTM's System Bus Access (SBA) unit, which is a debug-only master used for memory-mapled peer access when the core is halted or for background memory writes.
+- "Dual master can be used to read/write peripherals" — the memory bus needs **two master ports** feeding into it: one from the core's normal fetch/load-store path, one from the DTM's SBA path, so the debugger can inspect/patch IMEM and DMEM directly over JTAG without the core's cooperation.
+- "Load the program through JTAG... need a way to take a binary and implement into IMEM/DMEM... openocd is standard" — this replaces `$readmemh` + testbench injection with a real debug-transport-module (DTM) that exposes RISC-V Debug Module (DM) registers over JTAG, which OpenOCD drives to write ELF sections into memory over the SBA path.
+- "DTM-DMI connections route to IMEM and DMEM, bus interactions in detail" — the **DMI (Debug Module Interface)** inside the DTM talks to the Debug Module, and the Debug Module's SBA (System Bus Access) unit is what actually becomes the second AXI master hitting the memory crossbar. `jtag_dtm_stub.v` today is a placeholder for exactly this SBA master — it needs to become real.
+
+---
+
+## 2. Gap analysis, item by item (second tranche)
+
+### Item 1 — Physical chip boundary & top-level pins
+**Gap:** `riscv_top.v` (Phase 1) and `riscv_axi_system.v` (Phase 2) both currently expose internal signals loosely (VCD probes reference `uut.pc`, `uut.rf.registers[10]`, etc.) — there's no notion of "these five wires are the only debug pins, these two are the only functional pins."
+**What's needed:** a new top module (call it `riscv_chip_top.v`) whose *only* ports are:
+```
+TCK, TMS, TDI, TDO, TRST        // 5-wire JTAG, off-chip to the OpenOCD host
+UART_RX, UART_TX                // functional I/O
+VDD, GND                        // power
+```
+Everything else (core, crossbars, memories, PLIC, UART core) is instantiated *inside* this module and is invisible from outside the chip boundary. This is purely a wrapper/integration change — no internal module needs its logic altered for this item, just re-parented under a clean top with a minimal pin list.
+
+### Item 2 — Dual-input halt logic (OR-gate, two-way handshake)
+**Gap:** There is currently no halt signal at all in the design — the core runs to completion combinationally/every cycle; the only "stall" concept is `core_stall` (PC/regfile freeze during a bus transaction), which is a *performance* stall, not a *debug* halt. These are different signals and must not be merged.
+**What's needed:**
+- A `Debug_Halt` wire driven by the DTM/DM (asserted when a debugger command like `halt` is issued).
+- A `SBA_Master_Halt` wire, asserted while the SBA master is mid-transaction (so the core doesn't race the debugger's own memory writes).
+- `halt_req = Debug_Halt | SBA_Master_Halt` (the OR-gate), feeding a new halt port on `riscv_core.v`.
+- The path back must be **two-way**: the core needs a `halt_ack`/`core_halted` status output so the DM can confirm the core actually stopped (RISC-V debug spec calls this the `halted` bit in `dmstatus`) before OpenOCD proceeds with register/memory access.
+- Explicitly: the crossbar (`axil_crossbar_wrap_3x3.v` or its replacements) must **not** generate any halt signal itself — it only ever sees `core_stall`-style bus-busy signals, never a debug halt. Keep those two concepts on separate wires all the way through.
+
+### Item 3 — Hierarchical bus realignment
+**Gap:** `axil_crossbar_wrap_3x3.v` is flat: 3 masters × 3 slaves, with IMEM/DMEM/UART all as equal siblings. This is what the notes call out to deprecate.
+**What's needed — two cascaded crossbars:**
+- **Tier 1 (memory domain, high-speed):** a crossbar with **2 master ports** (core IF+MEM combined via arbitration, or kept as 2 separate ports — either way this is the "1" in "1 is the core") **+ 1 more master port for the DTM's SBA unit** ("2 is the DTM"), and **2 slave ports** (IMEM, DMEM). Generate with `axil_crossbar_wrap.py -p 3 2` (3 masters: if-fetch, data, SBA; 2 slaves: IMEM, DMEM) — or `-p 2 2` if you arbitrate IF+MEM into one master port before the crossbar.
+- **Tier 2 (peripheral domain, low-speed):** a small crossbar cascaded from **one master port coming down from Tier 1** (a single bridge master representing "everything that isn't memory"), fanning out to UART and the new PLIC. Generate with `axil_crossbar_wrap.py -p 1 2`.
+- Practically: replace `axil_crossbar_wrap_3x3.v` with `axil_crossbar_wrap_mem.v` (`-p 3 2`) and `axil_crossbar_wrap_periph.v` (`-p 1 2`), and add a bridge master module (an AXI4-Lite pass-through) sitting between them.
+- **Latency/stall handling:** don't build a new stall mechanism for the peripheral tier — `uart_axil.v` already implements AXI4-Lite ready/valid handshaking, and that alone is sufficient to stall the CPU pipeline whenever the UART is busy, exactly as `core_stall` already does today for the memory tier. No crossbar-driven halt is needed anywhere (reinforces item 2's constraint).
+
+### Item 4 — On-chip PLIC
+**Gap:** No interrupt controller exists yet; `riscv_core.v` has no interrupt input, no vectoring, no ISR jump logic.
+**What's needed:**
+- Instantiate a RISC-V-compliant PLIC as a **new slave on the Tier 2 peripheral crossbar** (alongside UART).
+- Wire UART's interrupt line (TX/RX ready, frame error, etc. — you already have the STATUS register bits `rx_frame_err`, `rx_overrun`, `rx_busy`, `tx_busy`, `rx_valid` in `uart_axil.v`, so the PLIC input is an OR/priority-encode of those) into one PLIC interrupt source.
+- Add a separate, non-maskable interrupt (NMI) input path that bypasses PLIC priority masking entirely — typically wired directly into the core's trap logic for the most severe/critical faults, since true NMIs are usually not routed through a maskable PLIC at all in the RISC-V debug spec (worth flagging to your teacher: standard PLICs don't have a "NMI" concept internally — NMI is usually a separate hard-wired path straight to the core, and PLIC only aggregates the maskable set. You may want to confirm with them whether "wire the controller to process... NMI" means literally through the PLIC or alongside it).
+- **Vectoring:** rather than the core reading a claim/complete register and polling, add a vector-address output from the PLIC (or from a small vector-table lookup block sitting between PLIC and core) so that on interrupt assertion the core's PC is forced directly to the correct ISR address — this requires a new input into `riscv_top.v`'s PC-mux logic (today the PC mux only chooses between `branch_target` and `pc+4`; it needs a third source, the vectored ISR address, gated by the new interrupt-pending signal).
+
+### Item 5 — Toolchain: OpenOCD + GDB, ELF-based loading
+**Gap:** `Makefile`/`hex_convert.py`/`$readmemh` is the entire current loading path — it is simulation-only and has no relationship to real silicon/FPGA bring-up.
+**What's needed:**
+- Keep `riscv64-unknown-elf-gcc` (already in use) but stop stopping at `.hex` — compile `testM.c`/`UART.C` straight to `.elf` and hand the `.elf` to OpenOCD/GDB, which write sections into IMEM/DMEM over JTAG → DTM → DM → SBA → Tier-1 crossbar, i.e. exactly the "item 1" dual-master path.
+- Write `openocd.cfg` targeting the custom TAP: since this is a custom (non-standard-vendor) RISC-V TAP, the key line is the JTAG scan-chain declaration, e.g.:
+  ```
+  adapter driver ftdi        # or jlink / whatever probe you use
+  jtag newtap riscv_single cpu -irlen 5 -expected-id 0x00000001
+  ```
+  `-irlen 5` must match whatever IR width `jtag_dtm_stub.v`'s replacement actually implements — this has to be decided together with the real DTM's IR decode width, it's not an arbitrary choice.
+- `$readmemh`/`uart_program.hex` can stay for the Phase-1/Phase-2 *simulation regression suite* (there's real value in keeping a fast iverilog-based CI check) — the notes say to deprecate it as the loading mechanism for the real system, not necessarily delete it as a test tool.
+
+---
+
+## 3. Updated address map (proposed)
+
+| Region | Base | Size | Bus tier | Notes |
+|---|---|---|---|---|
+| IMEM | `0x0000_0000` | 64 KB | Tier 1 (memory) | unchanged |
+| DMEM | `0x0001_0000` | 64 KB | Tier 1 (memory) | unchanged |
+| Peripheral bridge window | `0x1000_0000` | — | Tier 1 → Tier 2 | single master port down to Tier 2 |
+| UART | `0x1000_0000` | 256 B | Tier 2 (peripheral) | unchanged offsets |
+| PLIC | `0x1000_1000` (suggested) | 4 KB (typical PLIC footprint, can be smaller for 1–2 sources) | Tier 2 (peripheral) | new |
+
+The DTM/DM itself is **not memory-mapped on this bus** — it lives entirely on the JTAG/DMI side and only reaches memory through its own SBA master port into Tier 1, per item 1's "dual master" instruction.
+
+---
+
+## 4. File-level change list
+
+| File | Action |
+|---|---|
+| `jtag_dtm_stub.v` | Replace with real DTM: TAP FSM (5-bit IR per `-irlen 5`), DMI shift register, Debug Module with `dmcontrol`/`dmstatus`/`abstractcs`, and an SBA unit that becomes the second Tier-1 master. |
+| `axil_crossbar_wrap_3x3.v` | Deprecate. Replace with `axil_crossbar_wrap_mem.v` (`-p 3 2`, generated) and `axil_crossbar_wrap_periph.v` (`-p 1 2`, generated). |
+| *(new)* `axil_bridge_mem_to_periph.v` | Single-master pass-through bridging Tier 1's peripheral-window master port down into Tier 2. |
+| *(new)* `plic.v` | RISC-V-compliant PLIC, 1–2 interrupt sources initially (UART + NMI), vectored output. |
+| `riscv_core.v` | Add halt input (from OR-gate), `core_halted` status output, interrupt-pending + vector-address inputs feeding the PC mux, NMI input if wired separately from PLIC. |
+| `riscv_top.v` | PC mux gets a third source (vectored ISR address); halt logic gating. |
+| *(new)* `riscv_chip_top.v` | The physical top: 5 JTAG pins + UART_RX/TX + power only; instantiates everything else internally. |
+| `riscv_axi_system.v` | Restructure to instantiate the two-tier bus instead of the flat 3×3; add halt OR-gate; remove any crossbar-originated stall/halt signal if present. |
+| `Makefile` / build flow | Add an ELF-only target (no `objcopy`/`hex_convert.py` step) for the OpenOCD path; keep the existing hex path for the iverilog regression suite. |
+| *(new)* `openocd.cfg` | TAP declaration with `-irlen 5`, target script for the custom core, SBA-based `load_image`. |
+
+---
+
+## 5. Suggested build order
+
+1. **Item 1 first** (chip boundary) — it's pure wrapping, zero risk, and forces you to enumerate exactly which signals are internal vs. external before anything else changes.
+2. **Item 3** (hierarchical bus split) next, while `jtag_dtm_stub.v` is still a stub — you can validate the mem/peripheral split with the *existing* stub sitting on Tier 1's second master port, since the stub is already "passive" (i.e., it can stand in for an idle SBA master during this step).
+3. **Item 2** (halt OR-gate) — once the bus split is validated, add the halt path; it only needs to reach `riscv_core.v`, not touch the crossbars.
+4. **Item 4** (PLIC) — additive, self-contained on Tier 2.
+5. **Item 5** (real DTM + OpenOCD) last — replacing the stub with a real DTM and standing up the ELF/JTAG loading path is the highest-risk step and benefits from everything else already being stable and simulatable.
+
+This keeps every intermediate state simulatable in iverilog exactly like the existing `tb_riscv_axi_system.v`/`tb_uart_axi.v` flow, so regression testing stays possible the whole way through.
+
+---
+
+## 6. Known Deviations from Spec
+
+The first-pass integration of `references/`'s DTM/DM sources and a hand-rolled
+PLIC (see `jtag_dtm.v`, `plic.v` at the repo root) deliberately departs from
+full RISC-V debug-spec and PLIC-spec compliance in the ways below. Recorded
+here as a single, explicit reference for later.
+
+**Quick-reference checklist of what's deferred:**
+
+1. No execution-based debug: no `dcsr`/`dpc`, no debug ROM, no abstract-command
+   or program-buffer execution — see §6.1.
+2. PLIC's `irq_o` and NMI are not connected to `riscv_core.v` (no interrupt
+   input exists on the core yet) — see §6.2.
+3. `dm_csrs`'s `ndmreset_o` is left unconnected (tied off, not wired to any
+   system reset) — see §6.5.
+4. Toolchain switched from Icarus to Verilator because of a packed-struct
+   port/type incompatibility in `dm_csrs.sv` (and elsewhere); the new
+   Verilator test harnesses replicate the original testbenches' stimulus and
+   checks rather than porting the `.v` files themselves — see §6.4.
+
+### 6.1 Halt handshake is NOT full "execution-based debug"
+
+Upstream `pulp-platform/riscv-dbg`'s halt/resume model assumes the attached
+hart supports the RISC-V debug spec's *execution-based debug*: on
+`debug_req_o`, the core traps, saves `dpc`/`dcsr`, and redirects its PC to a
+fixed debug-ROM address (`dm::HaltAddress = 0x800`), where it executes ROM
+code (`dm_mem.sv`'s `debug_rom`/`debug_rom_one_scratch` — not adapted here)
+that polls go/resume flags and writes back a `HaltedAddr` status word over
+`dm_mem`'s own SRAM-slave port. That write is what ultimately sets
+`dm_mem`'s `halted_o`, which `dm_top.sv` wires *internally* (not as a
+top-level port) into `dm_csrs`'s `halted_i` — the bit `dmstatus.anyhalted`
+is built from.
+
+`riscv_core.v` is a bare single-cycle core with no CSRs, no trap logic, and
+no debug-mode PC redirect. Adding all of that was explicitly out of scope
+for this integration. Consequently:
+
+- **What's implemented**: a direct, simplified two-way handshake exactly as
+  described in section 2 above — `jtag_dtm.v` bypasses `dm_top.sv`/`dm_mem.sv`
+  entirely and instantiates `dm_csrs` + `dm_sba` directly. `debug_halt_o` =
+  `dm_csrs`'s `haltreq_o` (DMI-driven). `riscv_core.v` gained `halt_req`
+  (input) and `core_halted` (output) ports: `halt_req` freezes the PC in the
+  same always-block that already handles `core_stall`, and `core_halted` is
+  registered one cycle behind `halt_req`, confirming the freeze took effect.
+  `core_halted` is looped back into `jtag_dtm.v` and fed directly to
+  `dm_csrs`'s `halted_i` — so **`dmstatus.anyhalted` DOES correctly reflect
+  real core state**, which is actually *better* than what a `dm_top.sv`-based
+  wiring could ever provide (that internal path can't be driven at all
+  without a debug-ROM-capable core).
+- **What's NOT implemented**: the abstract-command/program-buffer execution
+  engine (`dm_mem.sv`, `debug_rom*`). No `dcsr`/`dpc`, no debug-mode PC
+  redirect, no GDB single-step or register-read-while-halted support.
+- **Practical consequence**: the wire-level `halt_req`/`core_halted`
+  handshake is real, correct, and independently verified in simulation
+  (`sim_jtag_dtm.cpp`). Standard OpenOCD's `riscv halt` — which, per the
+  official RISC-V OpenOCD driver, expects to drive the full abstract-command
+  protocol once it observes halted — will not complete an interactive
+  register-inspection workflow against this design. What OpenOCD *can* still
+  do usefully is the SBA-based memory path (§6.3 below): background
+  read/write into IMEM/DMEM while the core is halted, i.e. program loading,
+  which was item 5's actual goal.
+
+### 6.2 PLIC is a from-scratch, spec-referenced module — not an adaptation of `rv_plic.sv`
+
+`references/rv_plic.sv` is lowRISC's PLIC, built on TileLink-UL
+(`tlul_pkg::tl_h2d_t`/`tl_d2h_t`) and depends on four more files not present
+in `references/` (`rv_plic_reg_top`, `rv_plic_reg_pkg`, `rv_plic_gateway`,
+`rv_plic_target` — essentially all its actual register/gateway/priority
+logic). It was kept in `references/` purely as a register-semantics reading
+reference and is **not** adapted as source anywhere.
+
+`plic.v` (repo root) is instead hand-written directly against the
+[RISC-V PLIC spec](https://github.com/riscv/riscv-plic-spec), scoped to this
+project's actual need — **1 interrupt source (UART)**, 1 target — using a
+*compacted* register map (priority/pending/enable/threshold/claim-complete
+at offsets 0x00/0x04/0x08/0x0C/0x10) rather than the real spec's sparse
+byte layout (which reserves 4 KB for priority registers alone, assuming up
+to 1024 sources — impractical here). See `plic.v`'s header comment for the
+exact map.
+
+**NMI is explicitly NOT routed through the PLIC.** Real PLICs have no NMI
+concept — NMI is conventionally a separate, hard-wired path straight into
+the core's trap logic, bypassing priority masking entirely. Since
+`riscv_core.v` has no trap/interrupt logic of any kind yet (that's item 4's
+separate, larger PC-mux vectoring change), neither the PLIC's `irq_o` output
+nor a standalone NMI line are wired into the core this pass — `irq_o` is
+exposed as an SoC-level status output only, deferred until the core gains
+real interrupt input/vectoring support.
+
+### 6.3 SBA_Master_Halt is derived from the SBA-AXI bridge, not `dm_sba`'s internal `sbbusy_o`
+
+`dm_sba.sv`'s own busy flag (`sbbusy_o`) is an internal signal between
+`dm_csrs` and `dm_sba` inside the (unused, per §6.1) `dm_top.sv` wrapper —
+not exposed at any top-level port. Since `jtag_dtm.v` bypasses `dm_top.sv`
+and instantiates `dm_csrs`/`dm_sba` directly, it could in principle expose
+`sbbusy_o` itself — but `sba_axil_bridge.v` (the new SBA-to-AXI4-Lite
+bridge, mirroring `axi_master_bridge.v`'s FSM/stall convention) already
+tracks its own transaction-in-flight window (`state != IDLE`, spanning the
+same request-through-response cycles as `sbbusy_o` would), so
+`SBA_Master_Halt` is taken from there instead — functionally equivalent,
+and keeps the "the bridge owns its own busy signal" convention consistent
+with how `axi_if_bridge.v`/`axi_master_bridge.v` already expose `if_stall`/
+`mem_stall` in this codebase.
+
+### 6.4 Toolchain: Verilator, not Icarus, for anything touching the DTM
+
+Icarus Verilog 11.0's `-g2012` mode cannot elaborate `references/`'s
+SystemVerilog as-is — not a narrow gap, but a fundamental one, confirmed via
+several two-line repros unrelated to this project:
+
+- `parameter int unsigned X` (18 sites across `dm_csrs.sv`/`dm_mem.sv`/
+  `dm_sba.sv`/`dm_top.sv`) — parser rejects the two-token unsigned parameter
+  type outright.
+- SystemVerilog type parameters (`parameter type dtype = ...`) — unsupported
+  entirely (affects a from-scratch `fifo_v3.sv` substitute, not upstream
+  content).
+- `case (...) inside [A:B]:` range-case syntax — unsupported entirely
+  (2 sites in `dm_csrs.sv`).
+- **Any use of a package-scoped packed-struct/enum type in a module** —
+  ports, type casts, and even plain internal variable declarations all crash
+  Icarus's elaborator with an internal assertion (`elab_type.cc:86`). This
+  is the fundamental blocker: fixing it inside `dm_csrs.sv` alone would mean
+  converting ~12 internal type declarations and ~74 field-access sites
+  (essentially its entire register-file logic) from packed structs to flat
+  bit-vectors — a full rewrite, not a compatibility patch.
+
+Given that, `dm_pkg.sv`/`dm_csrs.sv`/`dm_sba.sv`/`dmi_jtag_tap.sv`/
+`dmi_jtag.sv` are kept **byte-identical** to `references/` at the repo root,
+and everything touching them (`jtag_dtm.v`, `fifo_v3.sv`, `dtm_glue_cells.sv`,
+`sba_axil_bridge.v`, and the SoC as a whole once `jtag_dtm.v` is in the
+instantiation graph) is verified with **Verilator 4.038** instead of the
+existing Icarus-based `Makefile` flow. Practical consequences:
+
+- The existing `axi-crossbar`/`axi-uart` iverilog `Makefile` targets (driving
+  `tb_riscv_axi_system.v`/`tb_uart_axi.v` unmodified) only work again if
+  `riscv_axi_system.v`'s `jtag` instantiation is reverted from `jtag_dtm.v`
+  back to `jtag_dtm_stub.v` (kept untouched in the repo for exactly this
+  rollback). `tb_riscv.v` (legacy `riscv_top`, no AXI, no DTM) is entirely
+  unaffected either way.
+- Verilator 4.038 (2020) predates full timing-control support (`--timing`,
+  added ~4.200+) and cannot run `@(posedge clk)`-style Verilog testbenches
+  either — confirmed via `%Error-UNSUPPORTED` on exactly those constructs in
+  the existing testbenches. New Verilator-driven regressions
+  (`sim_axi_regress.cpp`, `sim_uart_regress.cpp`, `sim_jtag_dtm.cpp` +
+  `Makefile` targets `axi-crossbar-v`/`axi-uart-v`/`dtm-test`) drive the
+  clock from C++ instead, replicating the same checks as the original
+  testbenches rather than reusing their `initial`-block timing controls.
+- A handful of `` `verilator public``/`` `verilator public_module`` markers
+  were added to `axil_ram.v`, `register_file.v`, `riscv_core.v`, and
+  `uart_axil.v` (repo-root/vendored files, not `references/`) purely so the
+  C++ harnesses can reach internal memory arrays/registers for test setup
+  and checking — a comment to every other tool, zero functional effect.
+
+### 6.5 `ndmreset_o` is left unconnected
+
+`dm_csrs.sv` exposes `ndmreset_o` (the "non-debug-module reset" the RISC-V
+debug spec has OpenOCD assert to reset the hart while leaving the DM itself
+running — e.g. before loading a new program) and a matching `ndmreset_ack_i`
+input. `jtag_dtm.v` ties `ndmreset_o` off unconnected and hard-wires
+`ndmreset_ack_i = 1'b0`. Wiring `ndmreset_o` to `riscv_axi_system.v`'s
+system `reset` would need an OR-gate with the existing external reset input
+(so a debugger-triggered reset doesn't require deasserting the board/testbench
+reset) and, since it's an SoC-wide reset fan-out rather than a signal local
+to `jtag_dtm.v` or `riscv_core.v`, was left out of this pass rather than
+folded in incidentally alongside the halt path. Practical consequence: an
+OpenOCD `riscv reset halt` or equivalent will not actually reset the core —
+only the wire-level `halt_req`/`core_halted` path (§6.1) and SBA memory
+access (§6.3) are live.

@@ -52,25 +52,37 @@ module uart_axil #(
 
     // UART pins
     input  wire                   rxd,
-    output wire                   txd
+    output wire                   txd,
+
+    // Interrupt line to the PLIC (source 1) — OR of the STATUS register
+    // bits, per the architecture doc's suggestion. Combinational, not
+    // registered: the PLIC's own pending logic is what latches/holds it.
+    output wire                   irq
 );
+/* verilator public_module */
+// Prevents Verilator from inlining this module away, so the C++ harnesses
+// can reach `top->uart0`'s internal TX handshake/prescale signals for
+// byte-capture and backdoor writes, mirroring what the existing iverilog
+// testbench (tb_uart_axi.v) does via Verilog hierarchical reference.
 
 // ── Internal UART AXI4-Stream signals ──────────────────────────────────────
 wire [7:0] m_axis_tdata;
 wire       m_axis_tvalid;
 reg        m_axis_tready;
 
-reg  [7:0] s_axis_tdata;
-reg        s_axis_tvalid;
-wire       s_axis_tready;
+reg  [7:0] s_axis_tdata  /* verilator public */;
+reg        s_axis_tvalid /* verilator public */;
+wire       s_axis_tready /* verilator public */;
 
 wire tx_busy, rx_busy, rx_overrun_error, rx_frame_error;
 
-reg [15:0] prescale_reg;
+reg [15:0] prescale_reg /* verilator public */;
 
 // ── RX one-byte buffer ──────────────────────────────────────────────────────
 reg [7:0]  rx_data_reg;
 reg        rx_valid_reg;
+
+assign irq = rx_frame_error | rx_overrun_error | rx_busy | tx_busy | rx_valid_reg;
 
 // Accept from UART when buffer is empty
 always @* m_axis_tready = !rx_valid_reg;
