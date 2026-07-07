@@ -7,8 +7,11 @@ module tb_riscv;
     integer cycle_count;
 
     riscv_top uut (
-        .clk   (clk),
-        .reset (reset)
+        .clk               (clk),
+        .reset             (reset),
+        .irq_i             (1'b0),
+        .isr_vector_addr_i (32'b0),
+        .nmi_i             (1'b0)
     );
 
     initial clk = 0;

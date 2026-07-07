@@ -30,6 +30,7 @@ module tb_riscv_axi_system;
     riscv_axi_system dut (
         .clk      (clk),
         .reset    (reset),
+        .dm_reset (reset),   // no DTM exercised here; tie to the same reset
         .uart_txd (uart_txd),
         .uart_rxd (uart_rxd)
     );

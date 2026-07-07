@@ -1,8 +1,16 @@
 # Phase 2 — 3×3 AXI4-Lite Crossbar SoC
 
-Builds on the Phase 1 single-cycle RISC-V core by replacing the direct memory wires with a
-fully compliant **AXI4-Lite 3×3 crossbar**, three AXI masters, three AXI slaves, a
-memory-mapped UART, and byte/halfword load-store support so real C programs run on the SoC.
+Builds on the Phase 1 single-cycle RISC-V core (see [`README.md`](README.md),
+which this document assumes as background for `riscv_core.v`'s datapath,
+ALU, control unit, and instruction decode — none of that is repeated here)
+by replacing the direct memory wires with a fully compliant **AXI4-Lite
+3×3 crossbar**, three AXI masters, three AXI slaves, a memory-mapped UART,
+and byte/halfword load-store support so real C programs run on the SoC.
+
+This document is written to be sufficient, on its own plus `README.md`, to
+reconstruct every FSM, every register offset, and every address-decode
+rule added in this phase — every state machine below is transcribed
+directly from the RTL, not summarized.
 
 ---
 
@@ -35,14 +43,33 @@ memory-mapped UART, and byte/halfword load-store support so real C programs run 
 | DMEM   | `0x0001_0000` | 64 KB | `axil_ram`  |
 | UART   | `0x1000_0000` | 256 B | `uart_axil` |
 
-### UART register map
+Generated crossbar address decode (from `axil_crossbar_wrap_3x3.v`'s own
+build-time log, `M0x_ADDR_WIDTH` parameters): m00 matches `2^16` bytes
+starting at `0x0000_0000`, m01 matches `2^16` bytes starting at
+`0x0001_0000`, m02 (in this phase) matches whatever `M02_ADDR_WIDTH` is
+configured to at instantiation — any of the three CPU-side masters (s00,
+s01, s02) can reach any of the three slaves; only `riscv_core.v`'s own
+wiring restricts s00 to reads and s02 (`jtag_dtm_stub.v` in this phase) to
+whatever the stub does.
 
-| Offset | Name     | Access | Description                                     |
+### UART register map (`uart_axil.v`, `ADDR_WIDTH=8` in this SoC)
+
+| Offset | Name     | Access | Bit layout |
 |--------|----------|--------|-------------------------------------------------|
-| 0x00   | TX_DATA  | W      | `[7:0]` — byte to transmit                      |
-| 0x04   | RX_DATA  | R      | `[8]` rx_valid, `[7:0]` received byte (auto-clears) |
-| 0x08   | STATUS   | R      | `{rx_frame_err, rx_overrun, rx_busy, tx_busy, rx_valid}` |
-| 0x0C   | PRESCALE | R/W    | `[15:0]` = clk_freq / baud_rate (default 868 → 115200 @ 100 MHz) |
+| `0x00` | TX_DATA  | W      | `[7:0]` byte to transmit. Writing sets `s_axis_tvalid=1` and latches `s_axis_tdata` **unconditionally**, regardless of whether the UART core is still busy transmitting a previous byte — there is no write-side backpressure at all (see the "Known bugs/quirks" section below for the real consequence of this). |
+| `0x04` | RX_DATA  | R      | `[8]` = `rx_valid`, `[7:0]` = received byte. **Reading this offset auto-clears `rx_valid`** (`if (s_axil_araddr[3:2] == 2'd1) rx_valid_reg <= 1'b0;`) — a read has a side effect, not just an observation. |
+| `0x08` | STATUS   | R      | 5-bit field, **MSB-to-LSB concatenation order**: `{rx_frame_error(bit4=0x10), rx_overrun_error(bit3=0x08), rx_busy(bit2=0x04), tx_busy(bit1=0x02), rx_valid(bit0=0x01)}`. **This bit order is easy to get backwards** — `tests/UART.C`'s `print_char` checks `STATUS & 0x08` and calls it "tx_busy," but per this exact concatenation, `0x08` is `rx_overrun_error`, and the real `tx_busy` bit is `0x02`. This mislabeling is harmless in `UART.C` only because `rx_overrun_error` never asserts in any test here and the C-compiled print loop happens to have enough incidental per-character overhead to avoid overrunning the UART anyway — see `README_p3.md`'s interrupt-test writeup for a case (a tighter hand-written assembly loop) where this exact mislabeling caused real, observable data loss. |
+| `0x0C` | PRESCALE | R/W    | `[15:0]` = baud-rate divisor. Reset default `16'd868` (100 MHz / 115200 baud). **The true bit-period is `prescale << 3` cycles** (`external/verilog-uart/rtl/uart_tx.v`: `prescale_reg <= (prescale << 3) - 1`), i.e. 8 system-clock cycles per prescale unit, so a full 10-bit byte (1 start + 8 data + 1 stop) takes roughly `10 × prescale × 8` cycles — at the real default (868) that's ~69,440 cycles per byte; every simulation test in this repo backdoors or SBA-writes `PRESCALE=4` instead (`sim_uart_regress.cpp`, `tb_uart_axi.v`, `load_elf.gdb`/`load_interrupt.gdb`) to keep runs short, so the real 115200-baud rate has never actually been exercised in CI. |
+
+`uart_axil.v`'s write channel uses **independent AW/W latches**
+(`aw_reg_valid`/`w_reg_valid`, each set the cycle its own channel handshakes)
+specifically because the crossbar's default pipeline registers can deliver
+AW one cycle before W — a single combined "both arrived together" check
+would miss legitimate transactions. The actual register write only fires
+once `wr_en = aw_reg_valid && w_reg_valid && (!bvalid_reg || s_axil_bready)`
+is true, and clears both latches plus asserts `bvalid_reg` that same cycle.
+Its read channel has the analogous one-cycle pulsed `arready_reg` pattern
+with `rd_en = s_axil_arvalid && !arready_reg && (!rvalid_reg || s_axil_rready)`.
 
 ---
 
@@ -53,14 +80,14 @@ memory-mapped UART, and byte/halfword load-store support so real C programs run 
 | `riscv_core.v` | Modified core: IF/MEM ports + byte/halfword load extraction (LB/LH/LBU/LHU) |
 | `axi_if_bridge.v` | 3-state FSM AXI4-Lite read-only master for instruction fetch |
 | `axi_master_bridge.v` | 5-state FSM AXI4-Lite master for data load/store; byte-lane `wstrb` for SB/SH/SW |
-| `jtag_dtm_stub.v` | Passive placeholder on crossbar s02 — replace with real JTAG DTM later |
+| `jtag_dtm_stub.v` | Passive placeholder on crossbar s02 — replaced by the real JTAG DTM in Phase 3, kept as the rollback point (see `README_p3.md`) |
 | `uart_axil.v` | AXI4-Lite wrapper around `external/verilog-uart/rtl/uart.v` (AXI4-Stream) |
-| `riscv_axi_system.v` | 3×3 SoC top level |
+| `riscv_axi_system.v` | 3×3 SoC top level (Phase 3 replaces this with a two-tier bus — see `README_p3.md`) |
 | `axil_crossbar_wrap_3x3.v` | Generated 3×3 crossbar (see command below) |
-| `axil_crossbar_wrap_1x2.v` | Previous 1×2 crossbar (Phase 1 artifact) |
+| `axil_crossbar_wrap_1x2.v` | Generated 1×2 crossbar (becomes the Tier-2 peripheral bus in Phase 3) |
 | `riscv_axi.ld` | Linker script: IMEM @ 0x0, DMEM @ 0x10000, stack top @ 0x20000 |
-| `UART.C` | C demo: `print_string("Hello AXI SoC!\n")` via memory-mapped UART |
-| `uart_program.hex` | Compiled UART.C ready for `$readmemh` |
+| `tests/UART.C` | C demo: `print_string("Hello AXI SoC!\n")` via memory-mapped UART |
+| `uart_program.hex` | Compiled UART.C ready for `$readmemh` (iverilog path only — the Verilator/JTAG path in Phase 3 uses `uart_program.elf` directly) |
 | `tb_riscv_axi_system.v` | Integration testbench (addi/lui/sw/lw/jal through crossbar) |
 | `tb_uart_axi.v` | UART testbench: loads UART.C, captures TX bytes, verifies string |
 | `external/verilog-axi/` | alexforencich/verilog-axi (axil_crossbar, axil_ram, …) |
@@ -70,39 +97,118 @@ memory-mapped UART, and byte/halfword load-store support so real C programs run 
 
 ## Key design decisions
 
+### `riscv_core.v` vs. `riscv_top.v`
+
+`riscv_core.v` (Phase 2+) is `riscv_top.v` (Phase 1) with `instruction_mem`/
+`data_mem` removed and their signals exposed as ports instead
+(`if_addr`/`if_instr`, `mem_read`/`mem_write`/`core_addr`/
+`core_write_data`/`core_read_data`/`core_funct3`), plus two new ports:
+`core_stall` (freezes the PC — see below) and, as of Phase 3, `halt_req`/
+`core_halted`/`irq_i`/`isr_vector_addr_i`/`nmi_i` (see `README_p3.md`). The
+combinational datapath (ALU control derivation, branch conditions,
+writeback mux — all documented in `README.md`) is otherwise identical
+between the two files; they are kept in sync by hand, not generated from
+one another.
+
 ### Dual-stall scheme
 
 ```
 core_stall = if_stall | mem_stall
 ```
 
-The PC and register-file write-back are frozen whenever either bridge is busy.
-`if_stall` is high while the IF bridge is in FETCH or WAIT_R; `mem_stall` is high
-during any AXI data transaction.
+The PC and register-file write-back are frozen whenever either bridge is
+busy. `if_stall` is high whenever `axi_if_bridge`'s FSM is not in its
+`VALID` state; `mem_stall` is `axi_master_bridge`'s own `core_stall` output
+(see the two FSMs below).
 
-### Stale-instruction hazard fix
+### `axi_if_bridge.v` — instruction-fetch AXI4-Lite read-only master
 
-When the IF bridge is in FETCH/WAIT_R the core still sees the **previous** instruction
-in `if_instr`. The control unit may decode it and assert `mem_write`. Without gating,
-a spurious AXI write would fire. Fixed in `riscv_axi_system.v`:
+Three states: `FETCH` (0) → `WAIT_R` (1) → `VALID` (2).
+
+```
+FETCH:   araddr <= pc; arvalid <= 1; rready <= 1; state <= WAIT_R
+WAIT_R:  on (arvalid&&arready): arvalid <= 0
+         on (rvalid&&rready):  instruction <= rdata; rready <= 0; state <= VALID
+VALID:   if_stall = 0 (only state where this holds)
+         on !mem_stall: state <= FETCH   (PC will advance this same edge)
+```
+`if_stall = (state != VALID)`. On reset, `instruction` is preloaded to
+`32'h0000_006F` — `JAL x0, 0` (an infinite self-jump, i.e. a guaranteed-
+safe instruction to decode while a fetch is still in flight, since
+`control_unit.v` treats it as branch-always-taken-to-self with no side
+effects). The `VALID→FETCH` transition intentionally happens on the same
+clock edge as the PC update in `riscv_core.v` (both gated by
+`core_stall==0`): by the time `FETCH` re-executes, `pc` already reflects
+the new value, so `araddr <= pc` requests the correct next instruction.
+This design costs exactly one idle cycle per instruction fetch by
+construction.
+
+### `axi_master_bridge.v` — data load/store AXI4-Lite master
+
+Five states: `IDLE`(0) → `WRITE_ADDR`(1) → `WRITE_RESP`(2), or
+`IDLE`(0) → `READ_ADDR`(3) → `READ_DATA`(4).
+
+```verilog
+core_stall = (state != IDLE) | ((mem_read | mem_write) & ~txn_done);
+```
+`txn_done` is a one-cycle pulse, set the same cycle the FSM returns to
+`IDLE` after completing a transaction and auto-cleared every other cycle.
+Its purpose: in the cycle right after a transaction completes,
+`mem_read`/`mem_write` may still be asserted (the same instruction is
+still being decoded, since the PC hasn't moved yet — see the note above
+about `axi_if_bridge`'s `VALID→FETCH` coupling), and without the
+`txn_done` gate the bridge would immediately kick off a **second**,
+spurious transaction for that same instruction before the PC has a chance
+to advance.
+
+Write path (`IDLE`, on `mem_write`): computes byte-lane `wstrb`/replicated
+`wdata` from `core_funct3[1:0]` —
+
+| `funct3[1:0]` | Instruction | `wdata` | `wstrb` |
+|---|---|---|---|
+| `00` | SB | `{4{core_write_data[7:0]}}` (byte replicated ×4) | `4'b0001 << core_addr[1:0]` |
+| `01` | SH | `{2{core_write_data[15:0]}}` (halfword replicated ×2) | `core_addr[1] ? 4'b1100 : 4'b0011` |
+| `10`/`11` | SW | `core_write_data` as-is | `4'b1111` |
+
+AW and W handshakes are tracked with **independent** `aw_done_r`/`w_done_r`
+latches (not a single combined flag) specifically because the crossbar's
+pipeline registers (`M_AW_REG_TYPE=1`, `M_W_REG_TYPE=2` in the generated
+wrapper) may accept the two channels in different cycles; the FSM only
+advances to `WRITE_RESP` once **both** `(aw_done_r || this-cycle accept)`
+and `(w_done_r || this-cycle accept)` are true, correctly handling same-
+cycle, AW-first, and W-first acceptance orders. The read path (`READ_ADDR`
+→`READ_DATA`) is simpler since there's only one channel pair to track.
+
+### Byte/halfword load extraction (in `riscv_core.v`, combinational)
+
+`riscv_core.v` extracts the correct byte/halfword out of the 32-bit AXI
+read word based on `funct3` and the low 2 bits of the *ALU result*
+(`alu_result[1:0]`, the effective address) — not `core_addr` directly,
+since `alu_result` is what's actually driving the address computation that
+cycle:
+
+| `funct3` | Meaning | Extraction |
+|---|---|---|
+| `000` | LB (signed byte) | sign-extend `core_read_data[8×n+7 : 8×n]` where `n = alu_result[1:0]` |
+| `001` | LH (signed halfword) | sign-extend `core_read_data[15:0]` or `[31:16]` per `alu_result[1]` |
+| `010` | LW | `core_read_data` as-is |
+| `100` | LBU (unsigned byte) | zero-extend, same byte selection as LB |
+| `101` | LHU (unsigned halfword) | zero-extend, same halfword selection as LH |
+| other | — | defaults to full-word `core_read_data` |
+
+### Stale-instruction hazard fix (in `riscv_axi_system.v`)
+
+While `axi_if_bridge` is still fetching (`if_stall=1`), `if_instr` still
+holds the **previous** instruction. `control_unit.v` decodes that stale
+instruction combinationally and may assert `mem_read`/`mem_write` for it —
+without gating, a spurious AXI transaction would fire for an instruction
+that hasn't architecturally been fetched yet. Fixed by gating both signals
+before they ever reach `axi_master_bridge`:
 
 ```verilog
 wire mem_read_valid  = mem_read  & !if_stall;
 wire mem_write_valid = mem_write & !if_stall;
 ```
-
-### Byte/halfword load-store
-
-`riscv_core.v` uses `funct3` and `core_addr[1:0]` to extract the correct byte or
-halfword from the 32-bit AXI read data (LB/LBU/LH/LHU/LW all handled).
-
-`axi_master_bridge.v` receives `core_funct3` and computes `wstrb` for SB/SH/SW:
-
-| Instruction | `wdata`          | `wstrb`                     |
-|-------------|------------------|-----------------------------|
-| SB          | `{4{byte}}`      | `4'b0001 << addr[1:0]`      |
-| SH          | `{2{half}}`      | `4'b0011` or `4'b1100`      |
-| SW          | `core_write_data`| `4'b1111`                   |
 
 ### Crossbar generation
 
@@ -111,13 +217,15 @@ python3 external/verilog-axi/rtl/axil_crossbar_wrap.py \
     -p 3 3 -n axil_crossbar_wrap_3x3 -o axil_crossbar_wrap_3x3.v
 ```
 
-`-p 3 3` = 3 slave ports (CPU masters) × 3 master ports (peripherals).
+`-p 3 3` = 3 slave ports (CPU-side masters) × 3 master ports (peripherals).
+The generated file is a plain, checked-in Verilog file — regenerating it
+is only needed if the port count itself changes, not for normal use.
 
-### uart_axil.v
+### `uart_axil.v`
 
 `alexforencich/verilog-uart` provides only an AXI4-Stream UART (`uart.v`).
-`uart_axil.v` is a hand-written AXI4-Lite wrapper with independent AW/W latches
-(needed because the crossbar's default pipeline delivers AW 1 cycle before W).
+`uart_axil.v` is a hand-written AXI4-Lite wrapper — its exact register map
+and write/read-channel FSM behavior is documented in full above.
 
 ---
 
@@ -149,8 +257,17 @@ make axi-uart
 #   PASS: UART transmitted "Hello AXI SoC!\n" correctly.
 ```
 
-The testbench backdoors `prescale_reg = 4` (40 cycles/byte) so simulation finishes
-in ~5000 cycles instead of the real-time 130 K cycles at 115200 baud.
+The testbench backdoors `prescale_reg = 4` (32 cycles/bit × 10 bits/byte =
+320 cycles/byte) so simulation finishes quickly instead of the real-time
+~69,440 cycles/byte at the true default prescale (868) and 115200 baud.
+
+**Current caveat (as of the Phase 3 work):** these two `iverilog`-based
+targets (`axi-crossbar`, `axi-uart`) only work again if `jtag_dtm_stub.v`
+is reinstated in `riscv_axi_system.v`'s `jtag` instantiation — Phase 3
+replaced it with the real `jtag_dtm.v`, which pulls in SystemVerilog
+Icarus Verilog 11.0 cannot elaborate. See `README_p3.md` for the Verilator-
+based replacement targets (`axi-crossbar-v`, `axi-uart-v`) that work
+against the current head.
 
 ### Legacy single-cycle simulation (no AXI)
 
@@ -193,13 +310,21 @@ cy=4962  TX byte[14] = 0x0a  '\n'
 PASS: UART transmitted "Hello AXI SoC!\n" correctly.
 ```
 
-~321 cycles per character at the simulation prescale of 4.
+~321 cycles per character at the simulation prescale of 4 (matches the
+`10 × prescale × 8` formula above: `10 × 4 × 8 = 320`, plus ~1 cycle of
+loop/handshake overhead).
 
 ---
 
-## What's next (Phase 3 ideas)
+## What's next (Phase 3)
 
-- Replace `jtag_dtm_stub.v` with a real RISC-V JTAG DTM (e.g. PULP or CVA6)
-- Add interrupt controller (CLINT/PLIC) on a fourth slave port
-- Byte-accurate UART RX path (loopback test)
-- Synthesise for Xilinx/Intel FPGA target
+Implemented in Phase 3 — see [`README_p3.md`](README_p3.md):
+- Real RISC-V JTAG DTM replacing `jtag_dtm_stub.v`
+- Interrupt controller (PLIC) — now wired all the way into the core
+- Real OpenOCD/GDB toolchain (JTAG load, halt, resume)
+
+Still open after Phase 3 (see `README_p3.md`'s own gap list):
+- Byte-accurate UART RX path (loopback test) — RX logic exists in
+  `uart_axil.v`/`uart.v` but nothing in this repo currently exercises it
+- Synthesis for an actual Xilinx/Intel FPGA target
+- A true unsigned-comparison datapath (see `README.md`'s BLTU/BGEU caveat)

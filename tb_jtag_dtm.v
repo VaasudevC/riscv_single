@@ -63,6 +63,7 @@ module tb_jtag_dtm (
     .debug_halt_o       (debug_halt_o),
     .sba_master_halt_o  (sba_master_halt_o),
     .core_halted_i      (core_halted_i),
+    .ndmreset_o         (),   // not exercised by this proof test
     .m_axil_awaddr      (m_axil_awaddr),
     .m_axil_awprot      (m_axil_awprot),
     .m_axil_awvalid     (m_axil_awvalid),

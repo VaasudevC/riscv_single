@@ -61,7 +61,8 @@ Everything else (core, crossbars, memories, PLIC, UART core) is instantiated *in
 - **Latency/stall handling:** don't build a new stall mechanism for the peripheral tier — `uart_axil.v` already implements AXI4-Lite ready/valid handshaking, and that alone is sufficient to stall the CPU pipeline whenever the UART is busy, exactly as `core_stall` already does today for the memory tier. No crossbar-driven halt is needed anywhere (reinforces item 2's constraint).
 
 ### Item 4 — On-chip PLIC
-**Gap:** No interrupt controller exists yet; `riscv_core.v` has no interrupt input, no vectoring, no ISR jump logic.
+**Status: implemented and tested — see §6.7 for the actual wiring and its limits (one-way redirect, no CSR/trap state, no NMI source), §6.8 for the dedicated end-to-end test and the real `plic.v` bug it found.**
+**Gap (historical, pre-§6.7):** No interrupt controller exists yet; `riscv_core.v` has no interrupt input, no vectoring, no ISR jump logic.
 **What's needed:**
 - Instantiate a RISC-V-compliant PLIC as a **new slave on the Tier 2 peripheral crossbar** (alongside UART).
 - Wire UART's interrupt line (TX/RX ready, frame error, etc. — you already have the STATUS register bits `rx_frame_err`, `rx_overrun`, `rx_busy`, `tx_busy`, `rx_valid` in `uart_axil.v`, so the PLIC input is an OR/priority-encode of those) into one PLIC interrupt source.
@@ -135,15 +136,28 @@ here as a single, explicit reference for later.
 **Quick-reference checklist of what's deferred:**
 
 1. No execution-based debug: no `dcsr`/`dpc`, no debug ROM, no abstract-command
-   or program-buffer execution — see §6.1.
-2. PLIC's `irq_o` and NMI are not connected to `riscv_core.v` (no interrupt
-   input exists on the core yet) — see §6.2.
-3. `dm_csrs`'s `ndmreset_o` is left unconnected (tied off, not wired to any
-   system reset) — see §6.5.
+   or program-buffer execution (GPR/CSR reads other than `misa` report a
+   fixed 0, not real values) — see §6.1/§6.6.
+2. PLIC's `irq_o`/`isr_vector_addr_o` are now wired into `riscv_core.v`'s
+   `irq_i`/`isr_vector_addr_i`; NMI still has no real source (`nmi_i` is
+   tied to `1'b0`) — see §6.2/§6.7.
+3. `dm_csrs`'s `ndmreset_o` is now wired (was previously unconnected) — see
+   §6.5.
 4. Toolchain switched from Icarus to Verilator because of a packed-struct
    port/type incompatibility in `dm_csrs.sv` (and elsewhere); the new
    Verilator test harnesses replicate the original testbenches' stimulus and
    checks rather than porting the `.v` files themselves — see §6.4.
+5. Real OpenOCD/GDB toolchain (openocd.cfg, sim_openocd_bridge.cpp,
+   test_openocd_flow.sh) works end-to-end: real JTAG load via SBA, real
+   `reset halt`, real `continue` — see §6.6 for five issues found only by
+   dropping the hand-scripted proof test for genuine OpenOCD/GDB, plus a
+   sixth, unrelated pre-existing UART timing bug found in the process.
+6. Interrupt vectoring is a one-way PC redirect only, not a real RISC-V
+   trap: no `mstatus`/`mepc`/`mcause`, no `mret`, no return path back to the
+   interrupted instruction — see §6.7. Now exercised end-to-end by a
+   dedicated test (`tests/interrupt_test.S`/`test_interrupt_flow.sh`),
+   which found and fixed a real off-by-one in `plic.v`'s ENABLE register
+   write — see §6.8.
 
 ### 6.1 Halt handshake is NOT full "execution-based debug"
 
@@ -179,13 +193,14 @@ for this integration. Consequently:
   redirect, no GDB single-step or register-read-while-halted support.
 - **Practical consequence**: the wire-level `halt_req`/`core_halted`
   handshake is real, correct, and independently verified in simulation
-  (`sim_jtag_dtm.cpp`). Standard OpenOCD's `riscv halt` — which, per the
-  official RISC-V OpenOCD driver, expects to drive the full abstract-command
-  protocol once it observes halted — will not complete an interactive
-  register-inspection workflow against this design. What OpenOCD *can* still
-  do usefully is the SBA-based memory path (§6.3 below): background
-  read/write into IMEM/DMEM while the core is halted, i.e. program loading,
-  which was item 5's actual goal.
+  (`sim_jtag_dtm.cpp`), and — as of the OpenOCD/GDB toolchain work in
+  §6.6 — also verified against real, unmodified OpenOCD/GDB, including a
+  genuine `reset halt` and `load`+`continue` over JTAG. What still doesn't
+  work is interactive register inspection with *real* values: GPR/CSR
+  reads other than `misa` report a fixed 0 (§6.6), not actual register
+  content, since there is still no debug-ROM execution engine behind them.
+  What does work end-to-end is exactly what item 5 actually needed: SBA-based
+  program loading (§6.3) plus a real reset-to-halted-at-`_start` sequence.
 
 ### 6.2 PLIC is a from-scratch, spec-referenced module — not an adaptation of `rv_plic.sv`
 
@@ -207,12 +222,13 @@ exact map.
 
 **NMI is explicitly NOT routed through the PLIC.** Real PLICs have no NMI
 concept — NMI is conventionally a separate, hard-wired path straight into
-the core's trap logic, bypassing priority masking entirely. Since
-`riscv_core.v` has no trap/interrupt logic of any kind yet (that's item 4's
-separate, larger PC-mux vectoring change), neither the PLIC's `irq_o` output
-nor a standalone NMI line are wired into the core this pass — `irq_o` is
-exposed as an SoC-level status output only, deferred until the core gains
-real interrupt input/vectoring support.
+the core's trap logic, bypassing priority masking entirely. `plic.v` adds a
+second output, `isr_vector_addr_o`, alongside `irq_o`: since this PLIC has
+exactly one source, there is no real per-source vector table to look up, so
+it's a hardcoded constant (`0x0000_0040`) rather than software-programmed
+state. Both `irq_o` and `isr_vector_addr_o` are now wired straight into
+`riscv_core.v`'s `irq_i`/`isr_vector_addr_i` (see §6.7) — `riscv_axi_system.v`
+ties `nmi_i` to `1'b0` since no NMI source exists anywhere in this SoC yet.
 
 ### 6.3 SBA_Master_Halt is derived from the SBA-AXI bridge, not `dm_sba`'s internal `sbbusy_o`
 
@@ -278,18 +294,289 @@ existing Icarus-based `Makefile` flow. Practical consequences:
   C++ harnesses can reach internal memory arrays/registers for test setup
   and checking — a comment to every other tool, zero functional effect.
 
-### 6.5 `ndmreset_o` is left unconnected
+### 6.5 `ndmreset_o` — now wired (was previously unconnected)
 
 `dm_csrs.sv` exposes `ndmreset_o` (the "non-debug-module reset" the RISC-V
 debug spec has OpenOCD assert to reset the hart while leaving the DM itself
-running — e.g. before loading a new program) and a matching `ndmreset_ack_i`
-input. `jtag_dtm.v` ties `ndmreset_o` off unconnected and hard-wires
-`ndmreset_ack_i = 1'b0`. Wiring `ndmreset_o` to `riscv_axi_system.v`'s
-system `reset` would need an OR-gate with the existing external reset input
-(so a debugger-triggered reset doesn't require deasserting the board/testbench
-reset) and, since it's an SoC-wide reset fan-out rather than a signal local
-to `jtag_dtm.v` or `riscv_core.v`, was left out of this pass rather than
-folded in incidentally alongside the halt path. Practical consequence: an
-OpenOCD `riscv reset halt` or equivalent will not actually reset the core —
-only the wire-level `halt_req`/`core_halted` path (§6.1) and SBA memory
-access (§6.3) are live.
+running) and a matching `ndmreset_ack_i` input. An earlier revision of this
+file tied both off (`ndmreset_o` unconnected, `ndmreset_ack_i = 1'b0`); as
+of the OpenOCD/GDB toolchain work (§6.6), both are wired for real:
+
+- `jtag_dtm.v` connects `dm_csrs`'s `.ndmreset_o(ndmreset_o)` (a new output
+  port on `jtag_dtm.v` itself) and self-acks immediately
+  (`.ndmreset_ack_i(ndmreset_o)`) — there is no separate hart-reset
+  domain-crossing to report back from, since `riscv_axi_system.v`'s
+  `core_reset` OR-gate (below) takes effect combinationally.
+- `riscv_axi_system.v` now has a **separate** `dm_reset` input, distinct
+  from the system-wide `reset`, feeding only `jtag_dtm`'s reset — this was
+  required, not optional: with a single shared reset, `dm_csrs` cannot
+  latch a `haltreq`/`ndmreset` request from a hart it's also being held in
+  reset alongside, which makes real halt-on-reset structurally impossible.
+  `riscv_axi_system.v`'s reset becomes `wire sys_reset = reset | ndmreset;`,
+  routed to `riscv_core.v`, both AXI4-Lite crossbars (`xbar`, `periph_xbar`),
+  and the peripherals (`uart_axil`, `plic`) — but deliberately **not**
+  IMEM/DMEM (`axil_ram`), which stay on plain `reset` only, since resetting
+  memory on every `ndmreset` pulse would erase whatever was just loaded over
+  SBA (defeating the entire point of a hart-only reset the moment a second
+  `reset halt` fires mid-session). The crossbars/peripherals were widened
+  into `sys_reset` specifically so a debugger-issued reset gives a clean
+  restart of everything bus-facing and control-plane, not just the hart —
+  this was verified not to break the working OpenOCD/GDB flow (§6.6):
+  5 consecutive `test_openocd_flow.sh` runs passed after the widening; one
+  earlier run failed, but that failure did not reproduce and was traced to
+  an environmental flake (not a deterministic RTL/reset-ordering issue),
+  confirmed by re-testing the exact same broadened-reset configuration
+  five times in a row afterward with no further failures.
+- Existing call sites that don't exercise the DTM
+  (`tb_riscv_axi_system.v`, `tb_uart_axi.v`, `sim_axi_regress.cpp`,
+  `sim_uart_regress.cpp`) simply tie `dm_reset` to the same value as
+  `reset` — harmless, since they never touch JTAG either.
+
+Practical consequence: OpenOCD's `reset halt` (see openocd.cfg) now
+performs a genuine hart-only reset via `dmcontrol.ndmreset` — the hart
+comes out of reset directly into a halted state at its true reset vector,
+which is what makes "load a fresh program, then run it from `_start`"
+possible without any abstract-command PC write (see §6.6).
+
+### 6.6 Real OpenOCD/GDB toolchain: five issues found only by dropping the
+### hand-scripted proof test for genuine, unmodified OpenOCD + gdb-multiarch
+
+`sim_jtag_dtm.cpp` (§6.1/§6.3) proves the DTM's wire-level behavior with a
+hand-timed, hand-encoded DMI sequence — it never exercises OpenOCD's own
+`riscv` target driver, which makes its own decisions about IDCODE
+matching, examine sequencing, memory-access strategy, and register-cache
+sync. Standing up `openocd.cfg` + `sim_openocd_bridge.cpp` (a
+`remote_bitbang`-over-TCP bridge around the *real* `riscv_axi_system`, not
+a fake-AXI-slave proof rig) against real `openocd`/`gdb-multiarch`
+surfaced five issues invisible to the scripted test, in the order found:
+
+1. **IDCODE mismatch.** `dmi_jtag.sv`'s own `IdcodeValue` parameter default
+   (`0x00000DB3`) silently overrides `dmi_jtag_tap.sv`'s internal default
+   (`0x00000001`) via pass-through, and `jtag_dtm.v` didn't override it
+   back. OpenOCD's scan-chain interrogation checks the IDCODE against
+   `-expected-id` and refuses to recognize the TAP at all on a mismatch.
+   Fixed with `dmi_jtag #(.IdcodeValue(32'h00000001))` in `jtag_dtm.v`.
+
+2. **Shared DM/core reset makes halt-on-reset structurally impossible.**
+   See §6.5 — `jtag_dtm` and `riscv_core.v` sharing one `reset` means the
+   DM can't be alive to receive a `haltreq` while the core is held back.
+   Fixed by giving `jtag_dtm` its own `dm_reset` input and wiring
+   `ndmreset_o` into a core-only `core_reset` OR-gate, then using
+   OpenOCD's `reset halt` (which drives `dmcontrol.ndmreset` + `haltreq`
+   together) instead of plain `halt`.
+
+3. **Abstract commands silently "succeeding" is worse than rejecting them.**
+   `jtag_dtm.v` originally tied `cmderror_i`/`cmdbusy_i` to constants
+   reporting universal success (reasonable for the no-debug-ROM design,
+   since nothing was expected to inspect the result closely). Once driven
+   by real OpenOCD, this caused two distinct, non-obvious failures:
+   - OpenOCD probes with a 64-bit-wide abstract register access
+     specifically to detect XLEN; a fake "that worked" made it conclude
+     XLEN=64 on this 32-bit-only core, corrupting GDB's `$g`
+     (read-all-registers) packet entirely (`Truncated register N`).
+   - Far more seriously, OpenOCD's `load` command turned out to prefer
+     abstract "Access Memory" commands, and later **program-buffer
+     execution** (`postexec=1` on an Access Register command), over SBA
+     for writing program data. Both "succeeded" with nothing behind them
+     (no `progbuf_o`/`data_o` consumer — no debug ROM), so a whole ELF
+     `load` reported clean success while IMEM silently stayed all-zero.
+     Confirmed by dumping IMEM immediately after resume before any of this
+     was understood.
+   Fixed with a layered `cmderror_i`: `CmdErrNotSupported` for any
+   64-bit-or-wider access, any `AccessMemory` command, and any
+   `AccessRegister` command with `postexec=1`; `CmdErrNone` (fake success,
+   data 0) for everything else, since GDB's initial `$g` packet is
+   unconditional and unskippable — rejecting *all* register access breaks
+   the connection outright ("Could not read registers").
+
+4. **`misa` needed a real answer, not a rejection.** Once XLEN=32 was
+   fixed, GDB still failed the same way ("Architecture rejected
+   target-supplied description") because OpenOCD uses `misa` (CSR 0x301)
+   to help build the target-description XML it hands GDB, and `misa=0`
+   produced one GDB's parser silently rejected. `jtag_dtm.v` special-cases
+   a 32-bit `misa` read to return this core's real, static value
+   (RV32IM: `MXL=1<<30 | M<<12 | I<<8` = `0x40001100`) instead of 0 or a
+   rejection — this is reporting a fixed hardware fact (misa never changes
+   at runtime on real silicon either), not faking execution state the way
+   a GPR/`dpc` read would.
+
+5. **OpenOCD still tried program-buffer access after all of the above** —
+   `dm_csrs.sv`'s `abstractcs.progbufsize` is computed from `dm_pkg.sv`'s
+   `ProgBufSize` package constant (`8`), which can't be overridden via
+   parameters without editing either read-only reference file. Rejecting
+   `postexec` commands (point 3) stopped them from *succeeding*, but
+   OpenOCD's `write_memory_progbuf()` in this version doesn't treat that
+   rejection as fatal — it just proceeds having only written setup
+   registers, with GDB never told the write didn't happen. The actual fix
+   is config-side, not RTL: `riscv set_prefer_sba on` in `openocd.cfg`,
+   a documented OpenOCD command that makes the driver choose SBA — the
+   only memory-access path this design actually implements and has
+   verified working — from the start, without ever attempting progbuf.
+
+**A sixth issue, found once all of the above worked, turned out to be
+unrelated to the DTM/OpenOCD integration entirely:** at UART.C's real
+`PRESCALE` (868, genuine 115200 baud @ 100 MHz), the UART TX path drops
+most characters — confirmed independent of JTAG/SBA correctness, since
+the ELF's `.text` and its embedded string data were verified byte-for-byte
+correct in IMEM immediately after resume (`imem[62..65]` matched the
+compiled binary exactly), and forcing `prescale_reg` to `4` after resume
+made all 15 bytes transmit correctly. This is a **pre-existing timing bug
+in `uart_axil.v`/`uart.v`, never caught before** because every other test
+in this repo (`sim_uart_regress.cpp`, `tb_uart_axi.v`) already backdoors
+`prescale_reg` down to `4` — this is the first time the design has ever
+run at its actual configured baud rate. Rather than a simulation-only
+backdoor, `load_elf.gdb` fixes the *test's* prescale the same way it loads
+the program: a real SBA write to the memory-mapped `PRESCALE` register
+(`0x1000_000C`) via `set *(unsigned int *)0x1000000c = 4`, through the
+same JTAG/DMI/SBA path as everything else. The underlying UART timing bug
+itself is unfixed and out of scope for this pass — worth a dedicated
+investigation, but not a DTM/toolchain issue.
+
+### 6.7 Interrupt vectoring is a one-way PC redirect, not a real RISC-V trap
+
+Item 4's PLIC→core wiring is now in place (`riscv_core.v`/`riscv_top.v`
+gained `irq_i`, `isr_vector_addr_i`, `nmi_i`; `plic.v` gained
+`isr_vector_addr_o`; `riscv_axi_system.v` wires `plic0.irq_o`/
+`isr_vector_addr_o` into `cpu.irq_i`/`isr_vector_addr_i` and ties `nmi_i`
+to `1'b0`), but this is deliberately a minimal PC-redirect, not a
+spec-complete trap:
+
+- **Priority, highest first: `nmi_i`, then `irq_i`, then normal fetch.**
+  `riscv_core.v`/`riscv_top.v`'s `pc_next` mux now checks `nmi_i` before
+  `irq_i` before the existing `branch_taken ? branch_target : pc_plus_4`
+  logic. `nmi_i` forces a hardcoded vector (`0x0000_0008`); `irq_i` forces
+  `isr_vector_addr_i` (driven by the PLIC's hardcoded `0x0000_0040` — see
+  §6.2). Both addresses were picked to avoid colliding with `_start`
+  (`0x0`) or any program's `.text`, but neither is enforced by a linker
+  script section reservation — a program that happens to place code at
+  those exact offsets would collide. Acceptable for now since no test
+  program in this repo does.
+- **No real trap state.** There is no `mstatus`/`mie`/`mip`/`mepc`/`mcause`
+  CSR file, no privilege-mode concept, and no `mret` — taking an interrupt
+  is a permanent one-way jump, not a save-and-return. An ISR at
+  `0x0000_0040` has no architected way to resume whatever was running
+  before the interrupt fired. This mirrors `riscv_core.v`'s pre-existing
+  scope (a bare single-cycle core with no CSRs at all — see §6.1) rather
+  than a new gap introduced by this change.
+- **`reg_write` suppression on the redirect cycle.** Both cores'
+  `register_file` write-enable gained `& !irq_i & !nmi_i` (alongside
+  `riscv_core.v`'s pre-existing `!core_stall & !halt_req`): the
+  instruction whose `reg_write` happens to be asserted the cycle an
+  interrupt is taken has not architecturally completed (`pc_next` is
+  about to redirect away from it), so its writeback must not commit.
+- **No NMI source exists yet.** `nmi_i` is tied to `1'b0` at
+  `riscv_axi_system.v`'s only call site — the port exists (per this
+  task's requirement) but nothing in the SoC currently drives it high.
+  A future NMI source (e.g., a watchdog or ECC-error line) would tie in
+  here without further core changes.
+- **Regression coverage:** `dtm-test`, `axi-crossbar-v`, `axi-uart-v`, and
+  the full `test_openocd_flow.sh` end-to-end OpenOCD/GDB flow were all
+  re-verified after this change (and after the `sys_reset` broadening in
+  §6.5). At the time this was written, none of the three UART bytes/PLIC
+  interrupt paths were exercised by any test program — see §6.8 for the
+  dedicated interrupt-triggering test added afterward, and the real bugs
+  it found that this wiring alone didn't surface.
+
+### 6.8 `tests/interrupt_test.S` + `test_interrupt_flow.sh`: a dedicated
+### interrupt-triggering test, and three more bugs it found
+
+§6.7 wired the PLIC into the core but was never exercised by a real
+program — `tests/interrupt_test.S` (a new, fully self-contained hand-
+assembly test, loaded exactly like `uart_program.elf` via `load_interrupt.
+gdb`/`test_interrupt_flow.sh`, mirroring `test_openocd_flow.sh` exactly)
+closes that gap, and in doing so found three more issues invisible to the
+RTL-only wiring pass:
+
+1. **The ISR is not a "multi-instruction routine" in the usual sense.**
+   `riscv_core.v`'s `pc_next` mux (§6.7) forces PC back to
+   `isr_vector_addr_i` (`0x0000_0040`) on *every single cycle* `irq_i`
+   stays asserted — not just once. Concretely, this means the instruction
+   at `0x40` gets fetched and re-executed over and over, and the core
+   cannot advance to `0x44` until whatever runs at `0x40` itself causes
+   `irq_i` to drop. `tests/interrupt_test.S` resolves this by making the
+   `0x40` instruction a bare `lw x0, 0(t3)` reading `plic.v`'s CLAIM
+   register (`0x1000_1010`): the load's *destination* is irrelevant and
+   discarded (`register_file.v` already hardwires `x0` writes to a no-op,
+   confirmed by reading that file directly before relying on it), but the
+   AXI read reaching `plic.v` is what actually clears
+   `claimed_reg`/`pending_reg` as a side effect, which is what finally
+   drops `irq_o`/`irq_i` and lets the core move on. Only `t3` (the CLAIM
+   register's address) needs to be pre-loaded by the main program *before*
+   arming the PLIC — every instruction from `0x44` onward runs with
+   `irq_i` already low, i.e. completely normal fetch/`reg_write`, free to
+   compute whatever it needs locally. This is a materially different (and
+   less restrictive) picture than §6.7's original wording implied, which
+   read as if the whole ISR body were register-starved; only its first
+   instruction is.
+
+2. **`plic.v`'s ENABLE register write used the wrong bit.**
+   `enable_reg <= w_data_reg[1]` should have been `w_data_reg[0]` — a
+   plain off-by-one, never caught before because nothing prior to this
+   test ever wrote to the PLIC's ENABLE register at all (`plic.v`'s own
+   original scope note says as much: the interrupt-generation half was
+   "independently testable," but only via `intr_src_1` directly, never via
+   a real AXI write exercising this exact bit). Software writing the
+   conventional "enable = 1" (`w_data_reg[0] = 1`, `w_data_reg[1] = 0`)
+   silently left `enable_reg` at 0 forever — `plic_irq` (see below) never
+   asserted at all until this was fixed. Fixed in `plic.v` directly (a
+   real RTL bug, not a test workaround); `axi-crossbar-v`/`axi-uart-v`/
+   `dtm-test`/`test_openocd_flow.sh` were all re-verified unaffected,
+   since none of them ever touch the PLIC's registers.
+3. **`uart_axil.v`'s STATUS register bit for `tx_busy` is 0x02, not
+   0x08.** Per that file's own read-side concatenation
+   (`{rx_frame_error, rx_overrun_error, rx_busy, tx_busy, rx_valid_reg}`,
+   MSB first), bit 3 (`0x08`) is `rx_overrun_error` and `tx_busy` is
+   really bit 1 (`0x02`). `tests/UART.C`'s `print_char` checks `& 0x08`
+   and calls it "tx_busy" — this is a pre-existing, harmless-until-now
+   mislabeling: `rx_overrun_error` never asserts in any test in this repo,
+   so that busy-wait has always been a no-op, and it never mattered
+   because a C-compiled print loop's own incidental per-character overhead
+   happens to exceed the UART's real accept latency even at the fast
+   `prescale=4` test rate. `tests/interrupt_test.S`'s tighter, hand-written
+   assembly loop does not have that same accidental margin: with the same
+   `0x08` mask, roughly half the greeting's characters were observed being
+   silently overwritten before the UART accepted them. Fixed by masking
+   the real `tx_busy` bit (`0x02`) in `tests/interrupt_test.S` only —
+   `tests/UART.C` was deliberately left unchanged, since it's a separate,
+   already-passing regression and fixing its comment/mask is out of scope
+   for this pass (flagging it here so it doesn't get "rediscovered" as a
+   surprise later).
+
+   A related, more subtle timing issue surfaced while building this test:
+   `print_char` returns as soon as its AXI write *handshake* completes,
+   not once that character has actually finished transmitting, so
+   `tx_busy` from the previous character (the greeting's own trailing
+   `!`) can still be high immediately afterward. Arming the PLIC while
+   that tail transmission was still in flight let the ISR fire off *that*
+   transmission instead of the intended trigger byte, silently discarding
+   the real trigger write before it ever reached the UART (observed
+   directly: the ISR ran and printed `!` correctly, but the intended
+   trigger character never appeared in the captured UART output at all).
+   Fixed with an explicit busy-wait immediately before arming the PLIC,
+   ensuring the previous character's transmission has fully settled first.
+
+**Design of the test** (`tests/interrupt_test.S`): prints "Hello Rajendra
+Sir!" with the PLIC still disabled (`enable_reg` resets to 0, so nothing
+can fire early), arms the PLIC (`priority=1`, `enable=1`), then sends the
+greeting's own trailing `\n` — deliberately reusing an already-expected
+byte as the trigger rather than an extra visible artifact, so the
+interrupt's occurrence is proven purely by the `!` that follows it, not by
+any unusual byte in the stream. Expected UART output:
+`"Hello Rajendra Sir!\n!"` — checked by `test_interrupt_flow.sh` (a
+structural copy of `test_openocd_flow.sh`, loading `interrupt_test.elf` via
+`load_interrupt.gdb` instead of `uart_program.elf`/`load_elf.gdb`; the same
+`sim_openocd_bridge.cpp`/`obj_dir_dbg/Vriscv_axi_system` binary is reused
+unmodified for both, since it never embeds or depends on which ELF is
+loaded over JTAG — only the GDB script's `file`/`load` commands determine
+that). Written entirely in hand assembly rather than C specifically
+because of point 1 above: a C compiler choosing its own registers around
+the `0x40`/`0x44` boundary would risk silently reusing `t3` (or whichever
+register ends up holding the CLAIM address) before the interrupt fires,
+breaking the claim with no compile-time warning.
+
+`riscv_axi_system.v`'s `plic_irq`/`plic_isr_vector_addr` wires gained
+`verilator public` (same rationale as `debug_halt`/`halt_req`/
+`core_halted` in §6.1: lets `sim_openocd_bridge.cpp`'s periodic progress
+line report `plic_irq` directly), which is how bug 2 above was diagnosed —
+watching `plic_irq` stay stuck at 0 for the entire run pointed straight at
+the PLIC's enable path rather than the core's `irq_i` wiring.

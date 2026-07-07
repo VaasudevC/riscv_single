@@ -30,7 +30,7 @@ module riscv_core (
     input  wire        reset,
 
     // Instruction fetch interface (drives axi_if_bridge)
-    output wire [31:0] if_addr,          // = pc, the fetch address
+    output wire [31:0] if_addr /* verilator public */,  // = pc, the fetch address
     input  wire [31:0] if_instr,         // instruction returned by IF bridge
 
     // Data memory interface (drives axi_master_bridge)
@@ -46,7 +46,17 @@ module riscv_core (
 
     // Debug halt handshake (architecture doc section 2)
     input  wire        halt_req,         // 1 → hold PC for debug (Debug_Halt | SBA_Master_Halt)
-    output reg         core_halted       // 1 → PC-freeze confirmed in effect
+    output reg         core_halted,      // 1 → PC-freeze confirmed in effect
+
+    // Interrupt vectoring (PLIC + NMI). Priority, highest first: nmi_i,
+    // then irq_i, then normal fetch. Neither is a real trap: there is no
+    // mstatus/mepc/mcause CSR file and no return path (mret) yet, so this
+    // is a one-way vector redirect only — see riscv_axi_system.v/plic.v
+    // for the producer side and the architecture doc's deferred items for
+    // what's still missing to call this a complete trap implementation.
+    input  wire        irq_i,            // maskable interrupt request (from PLIC)
+    input  wire [31:0] isr_vector_addr_i,// target PC when irq_i is taken
+    input  wire        nmi_i             // non-maskable interrupt request
 );
 /* verilator public_module */
 // Prevents Verilator from inlining this module away, so the C++ harnesses
@@ -172,7 +182,18 @@ module riscv_core (
         (opcode == 7'b1100011 && (beq_cond|bne_cond|blt_cond|bge_cond|bltu_cond|bgeu_cond)) ? 1'b1 :
         1'b0;
 
-    assign pc_next = (branch && branch_taken) ? branch_target : pc_plus_4;
+    // NMI vector: a hardcoded fault address distinct from the normal reset
+    // vector (0x0000_0000, == _start), chosen the same way real RISC-V
+    // vectored-trap layouts reserve small fixed offsets for high-priority
+    // traps. 0x0000_0008 is otherwise unused address space in this design
+    // (IMEM occupies 0x0000_0000-0x0000_FFFF; nothing currently places code
+    // there), so it can't collide with a real program's .text.
+    localparam [31:0] NmiVectorAddr = 32'h0000_0008;
+
+    wire [31:0] normal_pc_next = (branch && branch_taken) ? branch_target : pc_plus_4;
+    assign pc_next = nmi_i ? NmiVectorAddr :
+                     irq_i ? isr_vector_addr_i :
+                     normal_pc_next;
 
     // PC: frozen when core_stall (bus busy) OR halt_req (debug halt) is
     // asserted — the OR happens here, once, rather than by merging the two
@@ -210,10 +231,14 @@ module riscv_core (
 
     register_file rf (
         .clk        (clk),
-        // Suppress writes while the pipeline is stalled (bus busy) or the
-        // debugger has halted the core: the same instruction keeps
-        // presenting reg_write=1, but the loaded value isn't valid yet.
-        .reg_write  (reg_write & !core_stall & !halt_req),
+        // Suppress writes while the pipeline is stalled (bus busy), the
+        // debugger has halted the core, or an interrupt/NMI is being taken
+        // this cycle: in all three cases the instruction whose reg_write
+        // is currently asserted has not actually completed architecturally
+        // (stalled/halted: writeback data isn't valid yet; irq/nmi: pc_next
+        // above is about to redirect away before this instruction's result
+        // should ever become visible).
+        .reg_write  (reg_write & !core_stall & !halt_req & !irq_i & !nmi_i),
         .rs1        (rs1),
         .rs2        (rs2),
         .rd         (rd),

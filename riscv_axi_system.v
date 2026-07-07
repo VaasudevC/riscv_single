@@ -53,6 +53,16 @@
 module riscv_axi_system (
     input  wire clk,
     input  wire reset,
+
+    // Separate, DM-only reset (power-on only — see sys_reset below for
+    // why this can't be the same wire as `reset`). Real halt-on-reset
+    // requires the debug module to stay operational while the hart is
+    // held back; sharing one reset makes that structurally impossible
+    // (the DM can't latch a haltreq from a hart it's also held in reset
+    // with). Existing testbenches that don't exercise the DTM just tie
+    // this to `reset` — see tb_riscv_axi_system.v/tb_uart_axi.v.
+    input  wire dm_reset,
+
     output wire uart_txd,
     input  wire uart_rxd,
 
@@ -74,12 +84,35 @@ module riscv_axi_system (
     wire core_stall = if_stall | mem_stall;
 
     // ──────────────────────────────────────────────────────────────────────
+    // System reset (dmcontrol.ndmreset via jtag_dtm's ndmreset_o, ORed with
+    // the full-chip `reset`). Routed to the cpu, both crossbars, and the
+    // peripherals (UART, PLIC) — everything except IMEM/DMEM (axil_ram),
+    // which stay on plain `reset` only. That split is deliberate, not an
+    // oversight: OpenOCD's `reset halt` is meant to give a clean restart of
+    // the hart and its bus-facing control logic (matching real hardware,
+    // where a warm/soft reset typically clears peripheral state machines
+    // too) without erasing whatever program image was already loaded into
+    // memory over SBA — wiring ndmreset into the RAMs as well would defeat
+    // the entire point of a hart-only reset the moment a debugger issues a
+    // second `reset halt` mid-session.
+    // ──────────────────────────────────────────────────────────────────────
+    wire ndmreset;
+    wire sys_reset = reset | ndmreset;
+
+    // ──────────────────────────────────────────────────────────────────────
     // Debug halt wires (architecture doc section 2)
     // ──────────────────────────────────────────────────────────────────────
-    wire debug_halt;        // from jtag_dtm: DMI haltreq
+    // `verilator public` so sim_openocd_bridge.cpp can log it directly for
+    // diagnostics (the actual halt-before-boot sequencing is now done via
+    // OpenOCD's own `reset halt` / dmcontrol.ndmreset — see sys_reset
+    // below — not by the harness watching this wire); without this
+    // annotation Verilator may fold the wire into an expression instead of
+    // keeping it as a readable symbol.
+    wire debug_halt        /* verilator public */; // from jtag_dtm: DMI haltreq
     wire sba_master_halt;   // from jtag_dtm: SBA transaction in flight
-    wire halt_req = debug_halt | sba_master_halt;
-    wire core_halted;       // looped back from riscv_core.v into jtag_dtm
+    wire halt_req /* verilator public */;
+    assign halt_req = debug_halt | sba_master_halt;
+    wire core_halted /* verilator public */;  // looped back from riscv_core.v into jtag_dtm
 
     // ──────────────────────────────────────────────────────────────────────
     // MEM-request gating
@@ -212,7 +245,12 @@ module riscv_axi_system (
     wire [1:0]  p_m01_rresp;
     wire        p_m01_rvalid,  p_m01_rready;
 
-    wire uart_irq;
+    wire        uart_irq /* verilator public */;
+    // `verilator public` for the same reason as debug_halt/halt_req/
+    // core_halted above: lets C++ harnesses log the PLIC->core interrupt
+    // path directly for diagnostics (see sim_openocd_bridge.cpp).
+    wire        plic_irq /* verilator public */;
+    wire [31:0] plic_isr_vector_addr /* verilator public */;
 
     // ======================================================================
     // Instances
@@ -220,19 +258,27 @@ module riscv_axi_system (
 
     // ── RISC-V core ────────────────────────────────────────────────────────
     riscv_core cpu (
-        .clk             (clk),
-        .reset           (reset),
-        .if_addr         (if_addr),
-        .if_instr        (if_instr),
-        .mem_read        (mem_read),
-        .mem_write       (mem_write),
-        .core_addr       (mem_addr),
-        .core_write_data (mem_write_data),
-        .core_read_data  (mem_read_data),
-        .core_funct3     (mem_funct3),
-        .core_stall      (core_stall),
-        .halt_req        (halt_req),
-        .core_halted     (core_halted)
+        .clk               (clk),
+        .reset             (sys_reset),
+        .if_addr           (if_addr),
+        .if_instr          (if_instr),
+        .mem_read          (mem_read),
+        .mem_write         (mem_write),
+        .core_addr         (mem_addr),
+        .core_write_data   (mem_write_data),
+        .core_read_data    (mem_read_data),
+        .core_funct3       (mem_funct3),
+        .core_stall        (core_stall),
+        .halt_req          (halt_req),
+        .core_halted       (core_halted),
+        .irq_i             (plic_irq),
+        .isr_vector_addr_i (plic_isr_vector_addr),
+        // No NMI source exists in this SoC yet (see plic.v's header: real
+        // PLICs don't generate NMIs, and no other module drives one) — tied
+        // low rather than left as a dangling top-level pin, so the port
+        // exists (per the task's port-shape requirement) without implying
+        // a real NMI source is wired up.
+        .nmi_i             (1'b0)
     );
 
     // ── Instruction-fetch AXI bridge (s00, read-only) ─────────────────────
@@ -288,7 +334,7 @@ module riscv_axi_system (
     // "Known Deviations" section for the simplified halt scheme.
     jtag_dtm jtag (
         .clk                (clk),
-        .reset              (reset),
+        .reset              (dm_reset),
 
         .tck_i              (tck_i),
         .tms_i              (tms_i),
@@ -300,6 +346,7 @@ module riscv_axi_system (
         .debug_halt_o       (debug_halt),
         .sba_master_halt_o  (sba_master_halt),
         .core_halted_i      (core_halted),
+        .ndmreset_o         (ndmreset),
 
         .m_axil_awaddr      (s02_awaddr),
         .m_axil_awprot      (s02_awprot),
@@ -339,7 +386,7 @@ module riscv_axi_system (
         .M02_ADDR_WIDTH   (32'd13)
     ) xbar (
         .clk  (clk),
-        .rst  (reset),
+        .rst  (sys_reset),
 
         // s00 — IF bridge (read-only; write channels tied inactive)
         .s00_axil_awaddr  (32'b0),
@@ -543,7 +590,7 @@ module riscv_axi_system (
         .M01_ADDR_WIDTH (32'd12)
     ) periph_xbar (
         .clk (clk),
-        .rst (reset),
+        .rst (sys_reset),
 
         // s00 — from Tier 1's m02
         .s00_axil_awaddr  (m02_awaddr),
@@ -615,7 +662,7 @@ module riscv_axi_system (
         .ADDR_WIDTH    (8)
     ) uart0 (
         .clk            (clk),
-        .rst            (reset),
+        .rst            (sys_reset),
         .s_axil_awaddr  (p_m00_awaddr[7:0]),
         .s_axil_awprot  (p_m00_awprot),
         .s_axil_awvalid (p_m00_awvalid),
@@ -641,14 +688,14 @@ module riscv_axi_system (
     );
 
     // ── PLIC — AXI4-Lite interrupt controller (Tier 2, m01) ────────────────
-    // irq_o is not consumed yet — riscv_core.v has no interrupt input; see
-    // plic.v's header and the architecture doc's deferred items.
+    // irq_o/isr_vector_addr_o now feed straight into cpu's irq_i/
+    // isr_vector_addr_i above.
     plic #(
         .DATA_WIDTH (32),
         .ADDR_WIDTH (8)
     ) plic0 (
         .clk            (clk),
-        .rst            (reset),
+        .rst            (sys_reset),
         .s_axil_awaddr  (p_m01_awaddr[7:0]),
         .s_axil_awprot  (p_m01_awprot),
         .s_axil_awvalid (p_m01_awvalid),
@@ -668,8 +715,9 @@ module riscv_axi_system (
         .s_axil_rresp   (p_m01_rresp),
         .s_axil_rvalid  (p_m01_rvalid),
         .s_axil_rready  (p_m01_rready),
-        .intr_src_1     (uart_irq),
-        .irq_o          ()   // not consumed this pass
+        .intr_src_1        (uart_irq),
+        .irq_o             (plic_irq),
+        .isr_vector_addr_o (plic_isr_vector_addr)
     );
 
 endmodule

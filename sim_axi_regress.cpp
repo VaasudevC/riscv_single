@@ -19,6 +19,7 @@ int main(int argc, char** argv) {
     Vriscv_axi_system* top = new Vriscv_axi_system;
 
     top->reset   = 1;
+    top->dm_reset = 1;   // DTM not exercised here; tie to the same reset
     top->uart_rxd = 1;   // UART idle
     top->tck_i   = 0;    // JTAG idle — DTM inactive for this test
     top->tms_i   = 0;

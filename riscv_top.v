@@ -2,7 +2,17 @@
 
 module riscv_top (
     input wire clk,
-    input wire reset
+    input wire reset,
+
+    // Interrupt vectoring — kept aligned with riscv_core.v's port additions
+    // (see that file's header comment for the priority/semantics; this
+    // legacy standalone core has no external instantiation site yet that
+    // drives these, so all three tie to inactive defaults at every current
+    // call site, same as reset behaves identically whether or not a caller
+    // exercises it).
+    input wire        irq_i,
+    input wire [31:0] isr_vector_addr_i,
+    input wire        nmi_i
 );
 
     // Program Counter
@@ -103,7 +113,14 @@ module riscv_top (
                           (opcode == 7'b1100011 && (beq_cond | bne_cond | blt_cond | bge_cond | bltu_cond | bgeu_cond)) ? 1'b1 :
                           1'b0;
 
-    assign pc_next = (branch && branch_taken) ? branch_target : pc_plus_4;
+    // See riscv_core.v's matching comment for why 0x0000_0008 is safe to
+    // use as a fixed NMI vector in this design.
+    localparam [31:0] NmiVectorAddr = 32'h0000_0008;
+
+    wire [31:0] normal_pc_next = (branch && branch_taken) ? branch_target : pc_plus_4;
+    assign pc_next = nmi_i ? NmiVectorAddr :
+                     irq_i ? isr_vector_addr_i :
+                     normal_pc_next;
 
     // PC update
     always @(posedge clk or posedge reset) begin
@@ -132,7 +149,9 @@ module riscv_top (
 
     register_file rf (
         .clk        (clk),
-        .reg_write  (reg_write),
+        // See riscv_core.v's matching comment: suppress the write when an
+        // interrupt/NMI redirect is being taken this cycle.
+        .reg_write  (reg_write & !irq_i & !nmi_i),
         .rs1        (rs1),
         .rs2        (rs2),
         .rd         (rd),

@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     auto& syms = *top->__VlSymsp;
 
     top->reset    = 1;
+    top->dm_reset = 1;   // DTM not exercised here; tie to the same reset
     top->uart_rxd = 1;
     top->tck_i    = 0;
     top->tms_i    = 0;

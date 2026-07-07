@@ -54,7 +54,7 @@ VERILATOR_FLAGS := -Wno-fatal -Wno-TIMESCALEMOD -Wno-WIDTH -Wno-UNUSED \
              -Wno-UNOPTFLAT -Wno-style -Wno-PINMISSING
 
 .DEFAULT_GOAL := help
-.PHONY: all help run sim axi-crossbar axi-uart axi-crossbar-v axi-uart-v dtm-test clean
+.PHONY: all help run sim axi-crossbar axi-uart axi-crossbar-v axi-uart-v dtm-test debug-sim clean
 
 # ── Legacy: single-cycle riscv_top ──────────────────────────────────────────
 help:
@@ -67,6 +67,15 @@ help:
 	@echo "  make axi-crossbar-v          — IF/MEM regression against the two-tier system"
 	@echo "  make axi-uart-v              — UART TX regression against the two-tier system"
 	@echo "  make dtm-test                — jtag_dtm.v proof test: TAP->DMI->halt, SBA->AXI"
+	@echo "OpenOCD/GDB toolchain (real JTAG load+halt+resume, not $$readmemh):"
+	@echo "  make debug-sim               — compile uart_program.elf, launch the"
+	@echo "                                 remote_bitbang Verilator bridge on :9824"
+	@echo "                                 (blocks waiting for OpenOCD to connect)"
+	@echo "  ./test_openocd_flow.sh       — full automated pipeline: sim + OpenOCD +"
+	@echo "                                 GDB load/run, checks for UART output"
+	@echo "  ./test_interrupt_flow.sh     — same pipeline, but with interrupt_test.elf:"
+	@echo "                                 proves the PLIC->core ISR vectoring path"
+	@echo "                                 (architecture doc Sec 6.7) over real JTAG"
 	@echo "  make clean                   — remove generated files"
 
 all run sim: program.hex
@@ -74,13 +83,17 @@ all run sim: program.hex
 	    data_mem.v control_unit.v riscv_top.v tb_riscv.v -g2001
 	vvp riscv_sim
 
-program.hex: $(PROG) $(ASM) riscv.ld hex_convert.py
+program.elf: $(PROG) $(ASM) riscv.ld
 	@echo "Compiling $(PROG) for legacy ROM..."
 	riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -nostdlib -nostartfiles \
 	    -T riscv.ld -o program.elf $(ASM) $(PROG)
+
+# program.elf is kept (not deleted after conversion) so it can be handed to
+# OpenOCD/GDB for JTAG loading instead of $readmemh — see openocd.cfg.
+program.hex: program.elf hex_convert.py
 	riscv64-unknown-elf-objcopy -O verilog program.elf /tmp/temp.hex
 	python3 hex_convert.py < /tmp/temp.hex > program.hex
-	rm -f /tmp/temp.hex program.elf
+	rm -f /tmp/temp.hex
 	@echo "Generated program.hex ($$(wc -l < program.hex) words)"
 
 # ── AXI 3x3 integration test ─────────────────────────────────────────────────
@@ -93,14 +106,30 @@ axi-uart: uart_program.hex
 	iverilog -o riscv_uart_tb tb_uart_axi.v $(AXI_RTLS) -g2001
 	vvp riscv_uart_tb
 
-uart_program.hex: tests/UART.C $(ASM) riscv_axi.ld hex_convert.py
+uart_program.elf: tests/UART.C $(ASM) riscv_axi.ld
 	@echo "Compiling UART.C for AXI SoC..."
 	riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -nostdlib -nostartfiles \
 	    -T riscv_axi.ld -o uart_program.elf $(ASM) tests/UART.C
+
+# uart_program.elf is kept (not deleted after conversion) — it's what
+# test_openocd_flow.sh/load_elf.gdb hand to GDB for JTAG loading.
+uart_program.hex: uart_program.elf hex_convert.py
 	riscv64-unknown-elf-objcopy -O verilog uart_program.elf /tmp/uart_temp.hex
 	python3 hex_convert.py < /tmp/uart_temp.hex > uart_program.hex
-	rm -f /tmp/uart_temp.hex uart_program.elf
+	rm -f /tmp/uart_temp.hex
 	@echo "Generated uart_program.hex ($$(wc -l < uart_program.hex) words)"
+
+# interrupt_test.elf is fully self-contained (its own _start, no start.S/
+# $(ASM) dependency) because its ISR at the fixed 0x40 vector needs exact,
+# hand-placed control over which registers hold what and exactly which
+# byte offset each instruction lands at (see tests/interrupt_test.S's
+# header) — letting a C compiler choose registers/reorder code around that
+# fixed address would be fragile. test_interrupt_flow.sh/load_interrupt.gdb
+# hand this straight to GDB for JTAG loading, same as uart_program.elf.
+interrupt_test.elf: tests/interrupt_test.S riscv_axi.ld
+	@echo "Compiling interrupt_test.S for AXI SoC (PLIC/ISR vectoring test)..."
+	riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -nostdlib -nostartfiles \
+	    -T riscv_axi.ld -o interrupt_test.elf tests/interrupt_test.S
 
 # ── Verilator: two-tier SoC regressions + JTAG DTM proof test ────────────────
 # Clock is driven from C++ (sim_*.cpp), not Verilog @(posedge clk) — see
@@ -129,9 +158,28 @@ dtm-test:
 	$(MAKE) -C obj_dir_jtag -f Vtb_jtag_dtm.mk
 	obj_dir_jtag/Vtb_jtag_dtm
 
+# ── OpenOCD/GDB toolchain: real JTAG load, not backdoor/$readmemh ────────────
+# sim_openocd_bridge.cpp wraps the full two-tier riscv_axi_system (unlike
+# sim_jtag_dtm.cpp's fake-AXI-slave proof harness) with a remote_bitbang TCP
+# listener, so OpenOCD drives the real TAP -> DMI -> SBA -> AXI4-Lite path
+# end to end. uart_program.elf (not the .hex) is what gets loaded, over JTAG.
+# Built as a file target (not .PHONY) so test_openocd_flow.sh can build it
+# without also launching it (the binary blocks waiting for OpenOCD to
+# connect, so it needs to be started in the background separately).
+obj_dir_dbg/Vriscv_axi_system: uart_program.elf sim_openocd_bridge.cpp $(VERILATOR_RTLS)
+	rm -rf obj_dir_dbg; mkdir -p obj_dir_dbg
+	verilator --cc $(VERILATOR_FLAGS) --top-module riscv_axi_system \
+	    -Mdir obj_dir_dbg --exe ../sim_openocd_bridge.cpp $(VERILATOR_RTLS)
+	$(MAKE) -C obj_dir_dbg -f Vriscv_axi_system.mk
+
+debug-sim: obj_dir_dbg/Vriscv_axi_system
+	@echo "Starting Verilator sim — remote_bitbang listening on localhost:9824 ..."
+	obj_dir_dbg/Vriscv_axi_system
+
 # ── Clean ─────────────────────────────────────────────────────────────────────
 clean:
 	rm -f program.hex program.elf uart_program.hex uart_program.elf \
+	      interrupt_test.elf \
 	      riscv_sim riscv_axi_tb riscv_axi_tb_3x3 riscv_uart_tb \
 	      *.vcd /tmp/temp.hex /tmp/uart_temp.hex
-	rm -rf obj_dir_axi obj_dir_uart obj_dir_jtag
+	rm -rf obj_dir_axi obj_dir_uart obj_dir_jtag obj_dir_dbg

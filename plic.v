@@ -32,12 +32,11 @@
  *   0x10  CLAIM      [0:0]  R    reading claims source 1 (returns 1 if claimed,
  *                                 clears pending); writing 1 completes it
  *
- * irq_o: level-sensitive interrupt line to the core. NOT wired into
- * riscv_core.v this pass — riscv_core.v has no interrupt input/vectoring
- * logic at all yet (that's the architecture doc's separate item 4, a much
- * larger change to riscv_core.v/riscv_top.v's PC mux). Exposed here as an
- * SoC-level status output so the interrupt-generation half of this module
- * is independently testable now, with core-side consumption deferred.
+ * irq_o: level-sensitive interrupt line to the core, now wired to
+ * riscv_core.v's irq_i (see riscv_axi_system.v's plic0 instantiation).
+ * isr_vector_addr_o carries the fixed ISR target address alongside it —
+ * see that port's own comment below for why it's a hardcoded constant
+ * rather than a real per-source vector table.
  */
 module plic #(
     parameter DATA_WIDTH = 32,
@@ -75,10 +74,24 @@ module plic #(
     // architecture doc's suggestion).
     input  wire                   intr_src_1,
 
-    // Interrupt notification to the (one) target — NOT wired to
-    // riscv_core.v this pass; see module header.
-    output wire                   irq_o
+    // Interrupt notification to the (one) target, now wired to
+    // riscv_core.v's irq_i (see riscv_axi_system.v's plic0 instantiation).
+    output wire                   irq_o,
+
+    // Target vector address, valid whenever irq_o is asserted. Hardcoded
+    // rather than derived from a real per-source vector table (this PLIC
+    // has exactly one source, so there is nothing to look up) — a real
+    // multi-source PLIC would instead read this from a claim/complete-
+    // indexed vector table maintained by software, not fix it in RTL.
+    output wire [31:0]            isr_vector_addr_o
 );
+    // 0x0000_0040 is an arbitrary, currently-unused address distinct from
+    // both the reset vector (0x0) and NmiVectorAddr (0x8, see
+    // riscv_core.v) — chosen with enough headroom that a real ISR could
+    // occupy a few instructions there without colliding with the NMI
+    // vector.
+    localparam [31:0] IsrVectorAddr = 32'h0000_0040;
+    assign isr_vector_addr_o = IsrVectorAddr;
 
     reg [2:0] priority0_reg;
     reg       pending_reg;
@@ -158,7 +171,7 @@ module plic #(
             if (wr_en) begin
                 case (aw_addr_reg[7:2])
                     6'h00: priority0_reg <= w_data_reg[2:0];   // 0x00 PRIORITY0
-                    6'h02: enable_reg    <= w_data_reg[1];     // 0x08 ENABLE
+                    6'h02: enable_reg    <= w_data_reg[0];     // 0x08 ENABLE
                     6'h03: threshold_reg <= w_data_reg[2:0];   // 0x0C THRESHOLD
                     6'h04: if (w_data_reg[0]) claimed_reg <= 1'b0; // 0x10 CLAIM/COMPLETE
                     default: ;

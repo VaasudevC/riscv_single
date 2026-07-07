@@ -63,6 +63,15 @@ module jtag_dtm (
     output wire        sba_master_halt_o, // SBA_Master_Halt: SBA transaction in flight
     input  wire        core_halted_i,     // looped back from riscv_core.v
 
+    // Hart-only reset (dmcontrol.ndmreset), previously left unconnected
+    // (§6.5) — now wired so OpenOCD's standard `reset halt` sequence can
+    // reset just the core (via riscv_axi_system.v's core_reset OR-gate)
+    // while jtag_dtm itself stays live on its own separate reset input.
+    // This is what makes real halt-on-reset possible: dm_csrs must remain
+    // operational while the core is held back, which requires the two to
+    // no longer share a single reset signal — see riscv_axi_system.v.
+    output wire        ndmreset_o,
+
     // AXI4-Lite master — same port names/shape as jtag_dtm_stub.v
     output wire [31:0] m_axil_awaddr,
     output wire [2:0]  m_axil_awprot,
@@ -104,7 +113,71 @@ module jtag_dtm (
   wire            dmi_resp_valid;
   wire            dmi_resp_ready;
 
-  dmi_jtag i_dmi_jtag (
+  // Abstract commands: NOT executed (no debug ROM, per the simplified
+  // halt scheme in Sec 6.1) — dm_csrs's command/data/progbuf outputs are
+  // otherwise unconnected. cmderror_i is judged per command TYPE rather
+  // than blanket-tied to one constant, because the two abstract command
+  // types behave very differently once driven by real OpenOCD/GDB rather
+  // than the hand-scripted proof test in sim_jtag_dtm.cpp:
+  //
+  //   AccessRegister (GPR/CSR reads for GDB's register cache): GDB issues
+  //   an unconditional `$g` (read all registers) packet the instant it
+  //   sees a stop reply — there is no way to make GDB skip this — so these
+  //   must keep reporting CmdErrNone (fake success, data 0) or the session
+  //   never gets past connecting ("Could not read registers"). The one
+  //   exception needing a REAL answer is `misa` (see below). The one
+  //   exception needing REJECTION is a 64-bit-wide access: OpenOCD probes
+  //   with one specifically to detect XLEN, and a fake "that worked" made
+  //   it conclude XLEN=64 on this 32-bit-only core, corrupting the
+  //   register-cache sync a different way (truncated 'g' packet).
+  //
+  //   AccessMemory (actual data writes): OpenOCD's `load` turned out to
+  //   prefer this over SBA for writing program data. Since it also
+  //   "succeeded" with nothing behind it, a whole ELF load reported no
+  //   errors while IMEM silently stayed all-zero (confirmed by dumping
+  //   IMEM right after resume). Rejecting this outright is what's needed
+  //   to force OpenOCD to fall back to SBA — the one path this design
+  //   actually implements and has verified working (sim_jtag_dtm.cpp).
+  wire            cmd_valid;
+  dm::command_t   cmd;
+
+  wire            cmd_aarsize_unsupported =
+      (cmd.cmdtype == dm::AccessRegister) && (cmd.control[22:20] > 3'd2);
+  wire            cmd_is_access_memory = (cmd.cmdtype == dm::AccessMemory);
+  // postexec=1 (ac_ar_cmd_t bit 18) means "execute the program buffer
+  // after this register transfer" — OpenOCD's other fallback for `load`
+  // once AccessMemory is rejected: write a target address/data into a
+  // register, then trigger a tiny store-loop staged in progbuf_o (also
+  // unconnected/no debug ROM). Rejecting this specifically (not full
+  // AccessRegister) is what actually forces the fallback all the way
+  // down to SBA, while plain postexec=0 register reads for GDB's `$g`
+  // keep working.
+  wire            cmd_is_postexec =
+      (cmd.cmdtype == dm::AccessRegister) && cmd.control[18];
+
+  // A 32-bit-wide `misa` read (CSR 0x301, dm regno = 0x0301) is answered
+  // with this core's real, static value (RV32IM: MXL=1<<30 | M<<12 | I<<8)
+  // rather than 0. Unlike a GPR/dpc read (real runtime state this design
+  // has no honest way to produce without a debug ROM — still not
+  // implemented), misa is architecturally constant for this hardware, so
+  // this is reporting a fixed hardware fact, not faking execution state.
+  // Needed because OpenOCD uses misa to pick which target-description XML
+  // to hand GDB; misa=0 produced one gdb-multiarch silently rejected,
+  // desyncing its register cache (truncated 'g' packet).
+  wire            cmd_is_misa_read =
+      (cmd.cmdtype == dm::AccessRegister) && cmd.control[17] && !cmd.control[16]
+      && (cmd.control[15:0] == 16'h301) && (cmd.control[22:20] <= 3'd2);
+  localparam logic [31:0] Rv32imMisa = 32'h4000_1100; // MXL=1 | M | I
+
+  dmi_jtag #(
+    // dmi_jtag.sv's own default (0x00000DB3) is an arbitrary upstream
+    // placeholder distinct from dmi_jtag_tap.sv's internal default
+    // (0x00000001) that it silently overrides via pass-through. Pinned
+    // here to 0x00000001 to match openocd.cfg's `-expected-id` and the
+    // architecture doc's TAP description — otherwise OpenOCD's IDCODE
+    // scan would mismatch and refuse to recognize the TAP at all.
+    .IdcodeValue      (32'h00000001)
+  ) i_dmi_jtag (
     .clk_i            (clk),
     .rst_ni           (rst_ni),
     .testmode_i       (1'b0),
@@ -173,9 +246,14 @@ module jtag_dtm (
     .dmi_resp_valid_o         (dmi_resp_valid),
     .dmi_resp_ready_i         (dmi_resp_ready),
     .dmi_resp_o               (dmi_resp),
-    .ndmreset_o               (),        // not wired this pass — see
-                                         // architecture doc §6.5
-    .ndmreset_ack_i           (1'b0),
+    .ndmreset_o               (ndmreset_o),
+    // ndmreset_ack_i normally confirms the hart-reset domain crossing
+    // completed (feeds dmstatus.allhavereset); this design has no separate
+    // hart-reset domain-crossing logic to report back from (riscv_axi_
+    // system.v's core_reset OR-gate takes effect combinationally), so the
+    // ack is tied directly to the request itself — an immediate self-ack,
+    // simplified the same way cmderror_i/cmdbusy_i are tied off elsewhere.
+    .ndmreset_ack_i           (ndmreset_o),
     .dmactive_o               (dmactive),
     .hartsel_o                (hartsel),
     .hartinfo_i               ('0),      // static, unused (no hart-info reporting)
@@ -185,15 +263,24 @@ module jtag_dtm (
     .haltreq_o                (haltreq),
     .resumereq_o              (resumereq),
     .clear_resumeack_o        (),
-    .cmd_valid_o              (),
-    .cmd_o                    (),
-    .cmderror_valid_i         (1'b0),
-    .cmderror_i               (dm::CmdErrNone),
+    .cmd_valid_o              (cmd_valid),
+    .cmd_o                    (cmd),
+    // cmderror_valid_i pulses in lockstep with cmd_valid_o (dm_csrs.sv:
+    // cmd_valid_q is itself a one-cycle pulse the cycle after a Command
+    // register write), so judging cmd's aarsize combinationally here lands
+    // in the same window a real executor's completion report would.
+    .cmderror_valid_i         (cmd_valid),
+    .cmderror_i               ((cmd_aarsize_unsupported || cmd_is_access_memory
+                                  || cmd_is_postexec)
+                                 ? dm::CmdErrNotSupported : dm::CmdErrNone),
     .cmdbusy_i                (1'b0),
     .progbuf_o                (),
     .data_o                   (),
-    .data_i                   ({dm::DataCount{32'h0}}),
-    .data_valid_i             (1'b0),
+    // data0 = misa's real value on a recognized misa read, else 0; data1
+    // (upper half, only meaningful for a 64-bit access) stays 0 — 64-bit
+    // accesses are already rejected via cmderror_i above.
+    .data_i                   ({32'h0, cmd_is_misa_read ? Rv32imMisa : 32'h0}),
+    .data_valid_i             (cmd_valid),
     .sbaddress_o              (sbaddress_csrs_sba),
     .sbaddress_i              (sbaddress_sba_csrs),
     .sbaddress_write_valid_o  (sbaddress_write_valid),

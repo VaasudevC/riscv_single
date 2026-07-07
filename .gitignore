@@ -8,3 +8,4 @@ riscv_uart_tb
 obj_dir_axi/
 obj_dir_uart/
 obj_dir_jtag/
+obj_dir_dbg/
