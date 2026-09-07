@@ -9,3 +9,7 @@ obj_dir_axi/
 obj_dir_uart/
 obj_dir_jtag/
 obj_dir_dbg/
+obj_dir_mac/
+obj_dir_macsoc/
+mnist_accel.hex
+tools/mnist_data/

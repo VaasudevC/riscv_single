@@ -13,9 +13,16 @@
 # targets below instead (dtm-test, axi-crossbar-v, axi-uart-v).
 PROG     ?= tests/sum.c
 ASM      := start.S
+# Phase 4 — MAC accelerator RTL (mac_accel.v is the AXI4-Lite wrapper and
+# the only module riscv_axi_system.v instantiates; the other two are its
+# datapath).  Tier 1 is now the 3x4 crossbar wrapper (m03 = mac_accel).
+MAC_RTLS := mac_pe.v mac_array.v mac_accel.v
+SEED     ?= 1
+ITERS    ?= 60
 AXI_RTLS := alu.v register_file.v control_unit.v riscv_core.v \
              axi_if_bridge.v axi_master_bridge.v jtag_dtm_stub.v \
-             uart_axil.v riscv_axi_system.v axil_crossbar_wrap_3x3.v \
+             uart_axil.v riscv_axi_system.v axil_crossbar_wrap_3x4.v \
+             $(MAC_RTLS) \
              external/verilog-axi/rtl/axil_crossbar.v \
              external/verilog-axi/rtl/axil_crossbar_wr.v \
              external/verilog-axi/rtl/axil_crossbar_rd.v \
@@ -35,7 +42,8 @@ VERILATOR_RTLS := dm_pkg.sv fifo_v3.sv dtm_glue_cells.sv dm_csrs.sv dm_sba.sv \
              dmi_jtag_tap.sv dmi_jtag.sv sba_axil_bridge.v jtag_dtm.v \
              alu.v register_file.v control_unit.v riscv_core.v \
              axi_if_bridge.v axi_master_bridge.v uart_axil.v plic.v \
-             riscv_axi_system.v axil_crossbar_wrap_3x3.v axil_crossbar_wrap_1x2.v \
+             riscv_axi_system.v axil_crossbar_wrap_3x4.v axil_crossbar_wrap_1x2.v \
+             $(MAC_RTLS) \
              external/verilog-axi/rtl/axil_crossbar.v \
              external/verilog-axi/rtl/axil_crossbar_wr.v \
              external/verilog-axi/rtl/axil_crossbar_rd.v \
@@ -54,7 +62,8 @@ VERILATOR_FLAGS := -Wno-fatal -Wno-TIMESCALEMOD -Wno-WIDTH -Wno-UNUSED \
              -Wno-UNOPTFLAT -Wno-style -Wno-PINMISSING
 
 .DEFAULT_GOAL := help
-.PHONY: all help run sim axi-crossbar axi-uart axi-crossbar-v axi-uart-v dtm-test debug-sim clean
+.PHONY: all help run sim axi-crossbar axi-uart axi-crossbar-v axi-uart-v dtm-test debug-sim clean \
+        mac-lint mac-test-v mac-soc-v mnist-weights
 
 # ── Legacy: single-cycle riscv_top ──────────────────────────────────────────
 help:
@@ -76,6 +85,14 @@ help:
 	@echo "  ./test_interrupt_flow.sh     — same pipeline, but with interrupt_test.elf:"
 	@echo "                                 proves the PLIC->core ISR vectoring path"
 	@echo "                                 (architecture doc Sec 6.7) over real JTAG"
+	@echo "Phase 4 — MAC accelerator (Verilator):"
+	@echo "  make mac-lint                — verilator -Wall lint of mac_pe/mac_array/mac_accel"
+	@echo "  make mac-test-v [SEED=n] [ITERS=n]"
+	@echo "                               — standalone constrained-random AXI test of mac_accel"
+	@echo "                                 (sim_mac_accel.cpp: scoreboard vs mac_ref.h + coverage)"
+	@echo "  make mac-soc-v               — full SoC: RISC-V runs tests/mnist_accel.c (driver +"
+	@echo "                                 HW-vs-SW MNIST benchmark), output checked vs golden"
+	@echo "  make mnist-weights           — retrain/requantise tests/mnist_weights.h (needs numpy)"
 	@echo "  make clean                   — remove generated files"
 
 all run sim: program.hex
@@ -176,10 +193,47 @@ debug-sim: obj_dir_dbg/Vriscv_axi_system
 	@echo "Starting Verilator sim — remote_bitbang listening on localhost:9824 ..."
 	obj_dir_dbg/Vriscv_axi_system
 
+# ── Phase 4: MAC accelerator ─────────────────────────────────────────────────
+mac-lint:
+	verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSED -Wno-PINCONNECTEMPTY \
+	    --top-module mac_accel $(MAC_RTLS)
+	@echo "mac-lint: clean"
+
+# Standalone DUT = mac_accel only; the C++ harness is the AXI master.
+mac-test-v:
+	rm -rf obj_dir_mac; mkdir -p obj_dir_mac
+	verilator --cc $(VERILATOR_FLAGS) -O2 --top-module mac_accel \
+	    -Mdir obj_dir_mac --exe ../sim_mac_accel.cpp -CFLAGS "-I.. -O2" $(MAC_RTLS)
+	$(MAKE) -C obj_dir_mac -f Vmac_accel.mk
+	obj_dir_mac/Vmac_accel +seed=$(SEED) +iters=$(ITERS)
+
+# Driver program: -O2 so the pure-software MAC loop it benchmarks against
+# is a fair baseline, not an unoptimised one.
+mnist_accel.elf: tests/mnist_accel.c tests/mac_accel.h tests/mnist_weights.h $(ASM) riscv_axi.ld
+	@echo "Compiling tests/mnist_accel.c for AXI SoC..."
+	riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
+	    -T riscv_axi.ld -o mnist_accel.elf $(ASM) tests/mnist_accel.c
+
+mnist_accel.hex: mnist_accel.elf hex_convert.py
+	riscv64-unknown-elf-objcopy -O verilog mnist_accel.elf /tmp/mnist_temp.hex
+	python3 hex_convert.py < /tmp/mnist_temp.hex > mnist_accel.hex
+	rm -f /tmp/mnist_temp.hex
+	@echo "Generated mnist_accel.hex ($$(wc -l < mnist_accel.hex) words)"
+
+mac-soc-v: mnist_accel.hex
+	rm -rf obj_dir_macsoc; mkdir -p obj_dir_macsoc
+	verilator --cc $(VERILATOR_FLAGS) -O2 --top-module riscv_axi_system \
+	    -Mdir obj_dir_macsoc --exe ../sim_mac_soc.cpp -CFLAGS "-I.. -O2" $(VERILATOR_RTLS)
+	$(MAKE) -C obj_dir_macsoc -f Vriscv_axi_system.mk
+	obj_dir_macsoc/Vriscv_axi_system
+
+mnist-weights:
+	python3 tools/train_mnist_int8.py
+
 # ── Clean ─────────────────────────────────────────────────────────────────────
 clean:
 	rm -f program.hex program.elf uart_program.hex uart_program.elf \
-	      interrupt_test.elf \
+	      interrupt_test.elf mnist_accel.elf mnist_accel.hex \
 	      riscv_sim riscv_axi_tb riscv_axi_tb_3x3 riscv_uart_tb \
-	      *.vcd /tmp/temp.hex /tmp/uart_temp.hex
-	rm -rf obj_dir_axi obj_dir_uart obj_dir_jtag obj_dir_dbg
+	      *.vcd /tmp/temp.hex /tmp/uart_temp.hex /tmp/mnist_temp.hex
+	rm -rf obj_dir_axi obj_dir_uart obj_dir_jtag obj_dir_dbg obj_dir_mac obj_dir_macsoc

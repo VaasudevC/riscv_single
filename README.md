@@ -10,7 +10,7 @@ scratch — every opcode, every control-signal truth table row, every
 address computation, and every module's exact combinational/sequential
 behavior is given below as it exists in the actual RTL, not summarized.
 For the later AXI-bus/JTAG/PLIC phases built on top of this core, see
-[`README_p2.md`](README_p2.md) and [`README_p3.md`](README_p3.md).
+[`README_p2.md`](README_p2.md), [`README_p3.md`](README_p3.md) and [`README_p4.md`](README_p4.md) (Phase 4: AXI4-Lite MAC accelerator + quantised-MNIST inference).
 
 ---
 

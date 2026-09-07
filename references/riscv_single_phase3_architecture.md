@@ -580,3 +580,148 @@ breaking the claim with no compile-time warning.
 line report `plic_irq` directly), which is how bug 2 above was diagnosed —
 watching `plic_irq` stay stuck at 0 for the entire run pointed straight at
 the PLIC's enable path rather than the core's `irq_i` wiring.
+
+---
+
+## 7. Phase 4 — AXI4-Lite MAC accelerator (`mac_accel.v`)
+
+Appended in the same spirit as §6: the decisions, the deviations from the
+task's literal wording, and every bug found, in order. The reverse-
+engineering-grade description of the resulting RTL/driver/verification
+lives in `README_p4.md`; this section is the *why* and the log.
+
+### 7.1 The four decisions taken before writing any RTL
+
+The task asked for "a parameterized 2D MAC array (4x4 or 8x8), an FSM, an
+AXI-Lite wrapper, an SV testbench with constrained-random stimulus and
+covergroups, a bit-accurate reference model, a scoreboard comparing
+cycle-by-cycle, a bare-metal driver, and a HW-vs-SW cycle benchmark", and
+ended by asking whether to start with an MLP array or a systolic array.
+Four facts about this repo/machine shaped the answers:
+
+1. **Output-stationary "MLP" array first, systolic deferred.** On a
+   single-cycle core whose every instruction fetch and every load/store is
+   an AXI4-Lite transaction through the crossbar, the bus — not the MACs —
+   is the bottleneck for batch-1 inference. A weight-stationary systolic
+   array's fill/drain skew buys nothing here without a DMA or a batch. The
+   PE (`mac_pe.v`) is deliberately just a registered multiplier so the
+   systolic follow-on can wrap it rather than replace it. The benchmark
+   confirmed the prediction to an almost embarrassing degree: 492 engine
+   cycles vs 70 307 cycles to push the 784-byte image in over the bus.
+2. **Executable verification in C++/Verilator; SystemVerilog bench shipped
+   but not run.** Verilator 4.038 (2020) and Icarus 11 cannot execute
+   classes, `randomize()` or `covergroup`s. Writing *only* the SV bench
+   the task literally asked for would have produced code that never ran.
+   So `sim_mac_accel.cpp` is the real environment (constrained-random AXI
+   BFM, scoreboard against `mac_ref.h`, functional coverage counters
+   printed as a table) and `tb_mac_accel.sv` is the same plan in SV with
+   real covergroups and DPI-C to the *same* C++ model. The SV bench was
+   elaborated with slang 11 (`pip install pyslang`) — zero errors, zero
+   warnings after adding `automatic` to five loop-local declarations — but
+   that is a front-end check, not a simulation, and `README_p4.md` says so.
+3. **Fourth Tier-1 crossbar port (3×4) at `0x2000_0000`/64 KB** instead of
+   squeezing into Tier 2. The Tier-2 window is 8 KB total and already holds
+   UART+PLIC; the 784→32 layer alone is 25 088 B of int8 weights. Tiling
+   weights through a 2 KB Tier-2 slot would have turned "load weights,
+   start, poll" into "load tile, start, poll, repeat" and made the driver
+   the complicated part. Being on Tier 1 also means the JTAG SBA master can
+   load the accelerator directly. `axil_crossbar_wrap_3x4.v` was generated
+   from the 3x3 wrapper by script (M03 blocks + `M_COUNT=4`).
+4. **Real weights, trained here with numpy.** No numpy/torch was installed;
+   `pip install --user numpy` was done, `tools/train_mnist_int8.py` trains
+   784-32-10 in fp32 and post-training-quantises with per-tensor symmetric
+   int8 and a power-of-two requantisation shift (SHIFT1=11) chosen from a
+   2 000-image calibration pass. int8 exact-integer test accuracy 96.33 %.
+   The generated `tests/mnist_weights.h` is committed (so the driver builds
+   without numpy); the MNIST download cache is gitignored.
+
+Two smaller structural choices worth recording: the **command FIFO** (4
+deep) exists partly because the task wanted FIFO full/empty coverage and a
+fake FIFO would have been dishonest — queued layer descriptors are a
+genuinely useful primitive (one poll for a whole network) even though the
+demo can't use it (single shared BIAS SRAM, see §7.3); and a **free-running
+64-bit cycle counter in the accelerator's register file** because the core
+has no CSRs at all (no `rdcycle`), and the benchmark needed a clock the
+driver could read without touching the Phase-1 core.
+
+### 7.2 Bugs found and fixed, in order
+
+1. **Verilator false combinational loop in the adder tree.** The first
+   `mac_array.v` built each row's tree as one heap-indexed
+   `wire node[0:2*COLS-2]` with `node[i] = node[2i+1] + node[2i+2]`. Verilator
+   4.038 treats the unpacked array as one signal and reports `UNOPTFLAT`
+   (self-dependency). Rewritten as one packed vector per tree level
+   (`g_lvl[lvl].v`), each level referencing only the previous level's
+   vector — no false loop, and it's the more synthesis-friendly form anyway.
+   Found by `verilator --lint-only -Wall`, before any simulation.
+2. **Four width/range lint errors** in `mac_accel.v` (`st_n` add, the
+   `st_n[9:3]` select on a 7-bit signal, `row_base + chunk` width, and a
+   `st_r == ROWS-1` compare). All real; the `st_n[9:3]` one would have been
+   a genuine functional bug for act writeback (silently truncated select).
+   Fixed by an explicit zero-extended `st_n_idx` and sized operands.
+   `make mac-lint` is now `-Wall` clean.
+3. **DIVU/REMU are not implemented in the core — the driver's decimal
+   printer printed garbage.** First full-SoC run: the driver's own
+   comparison printed `PASS`, but every digit in the UART transcript was
+   wrong (`label=7` → `2`, cycle counts nonsense) while every letter was
+   right. `riscv_core.v`'s `alu_ctrl` ladder only recognises
+   `is_m_type && funct3 ∈ {000,001,100,110}` (MUL, MULH, DIV, REM); for
+   `funct3=101` (DIVU) it falls through to `(funct3==3'b101) ? SRL`, and
+   `111` (REMU) to AND — so `u % 10` computed `u & 10`. gcc emits
+   `divu/remu` for every `uint32_t` division. Not fixed in the core (that's a
+   Phase-1 datapath change and this phase must not touch the core); the
+   driver now uses a subtract-over-powers-of-ten printer and a shift-
+   subtract `udiv_`, and the build is checked to contain zero div/rem
+   opcodes. Recorded in `README_p4.md` "Findings" with the exact decode.
+   `alu.v` does implement signed DIV/REM correctly, including the spec's
+   div-by-zero results.
+4. **DONE vs START same-cycle race** in `mac_accel.v`, found reading the RTL
+   for the README rather than by a test: `done <= cq_empty` in the NEXT→IDLE
+   branch is textually after the push's `done <= 1'b0`, so a START written
+   on the exact cycle the last tile finishes would leave DONE=1 while the
+   new command executed (BUSY would still be correct). Fixed by
+   `done <= cq_empty && !(push && !cq_full)`. Neither harness could hit it
+   (the driver W1Cs DONE before pushing; `wait_done` polls `DONE && !BUSY`),
+   which is exactly why it's noted here: the tests were not the thing that
+   found it. Both random seeds and the SoC run were repeated after the fix,
+   identical results.
+5. **Harness/toolchain nits**, each cost one build: Verilator 4.038 puts a
+   top module's `verilator public` signals on `__VlSymsp->TOP__mac_accel`
+   (not on `Vmac_accel`); the RISC-V toolchain has no newlib so `<stdint.h>`
+   fails on `include_next` (solved with `tests/mac_types.h` →
+   `<stdint-gcc.h>` under `-ffreestanding`); the SoC harness is run from
+   the repo root by `make`, so the golden file is `tests/mnist_golden.txt`
+   (first run failed to open it).
+
+### 7.3 Deviations from the task's literal wording
+
+* "Scoreboard compares DUT output against the reference model on a
+  cycle-by-cycle basis": the model is a functional model plus a
+  cycle-exact *timing formula* (`busy_cycles()` and the per-write cycle
+  expression), not a lockstep cycle simulator. Every result write is
+  checked on the cycle it occurs and `BUSY_CYC` is checked exactly; the
+  formula was derived from the FSM and confirmed by the RTL on the first
+  run (no tuning). The pipelined adder tree's intermediate values are not
+  compared per cycle.
+* "FIFO full/empty edge cases" — covered on the command FIFO (the only
+  FIFO in the design); there is deliberately no data FIFO between the SRAMs
+  and the array (the SRAMs *are* the buffers).
+* "Weight buffer memory maps … so the RISC-V core can address them
+  directly" — yes, but in the engine's tile-major layout; the driver
+  re-tiles from the natural `[N][K]` array as it stores, rather than the
+  accelerator supporting a natural layout (that would need a strided
+  address generator and cost the 1-block-per-cycle streaming).
+* Layers are run sequentially in the demo, not queued, because BIAS is one
+  SRAM without a base-offset field. Queuing is exercised by the standalone
+  test (T6) instead.
+* `irq_o` exists but is not wired into the PLIC (single-source PLIC, §6.2).
+
+### 7.4 Numbers (from `make mac-soc-v`, after all fixes)
+
+`weights=2677111 input=70307 layer1=669 layer2=859 readback=675
+hw_total=72510 engine_busy=492 sw=1782909 → x24.5 end to end, x3623.7
+engine-only`. The 492 is exactly `1+4·(98+15) + 1+2·(4+15)`. SW is ~70
+cycles per MAC because every instruction is an AXI fetch and every byte
+load an AXI read. The lesson for a Phase 5 is spelled out in
+`README_p4.md`: the next factor of ~30 is a DMA for activations, not a
+different array.

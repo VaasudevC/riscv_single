@@ -7,7 +7,7 @@
  * Block diagram:
  *
  *   ┌──────────────┐        ┌──────────────────────────┐
- *   │  riscv_core  │        │  axil_crossbar_wrap_3x3  │  (Tier 1 — memory)
+ *   │  riscv_core  │        │  axil_crossbar_wrap_3x4  │  (Tier 1 — memory)
  *   │              │ IF AXI │                          │ m00 │ IMEM axil_ram
  *   │  if_addr ────┼──────► │ s00 (IF bridge)          ├────►│ 0x0000_0000 64KB
  *   │  if_instr ◄──┼────────┤                          │
@@ -16,7 +16,9 @@
  *   │              │        │                          │
  *   │ halt_req◄────┼───┐    │ s02 (jtag_dtm SBA bridge)│ m02 │ peripheral-bridge
  *   │ core_halted──┼─┐ │    │      (real DTM master)   ├────►│ window (pass-through,
- *   └──────────────┘ │ │    └──────────────────────────┘      no separate module —
+ *   └──────────────┘ │ │    │                          │ m03 │ mac_accel (Phase 4)
+ *                     │ │    │                          ├────►│ 0x2000_0000 64KB
+ *                     │ │    └──────────────────────────┘      no separate module —
  *                     │ │                                     same AXI4-Lite on
  *                     │ │    ┌──────────────────────────┐     both sides)
  *                     │ └────┤  jtag_dtm                │           │
@@ -35,6 +37,7 @@
  *   0x0001_0000 – 0x0001_FFFF   64 KB  DMEM  (data load/store)        — Tier 1
  *   0x1000_0000 – 0x1000_00FF  256 B   UART  (AXI4-Lite UART)         — Tier 2
  *   0x1000_1000 – 0x1000_1FFF  4 KB    PLIC  (interrupt controller)   — Tier 2
+ *   0x2000_0000 – 0x2000_FFFF   64 KB  MAC   (mac_accel, Phase 4)      — Tier 1
  *
  * Stall vs. halt — kept on separate wires throughout, never merged
  * upstream of riscv_core.v (architecture doc section 2's explicit
@@ -49,6 +52,16 @@
  * elsewhere in the repo — see riscv_single_phase3_architecture.md's
  * "Known Deviations" section for the rollback path (this is the one
  * instantiation block to revert to fall back to the passive stub).
+ */
+/*
+ * Phase 4 addendum: Tier 1 is now axil_crossbar_wrap_3x4 — the fourth
+ * master port m03 (0x2000_0000, 64 KB) goes straight to mac_accel.v, the
+ * AXI4-Lite MAC accelerator.  It sits on Tier 1 rather than the Tier-2
+ * peripheral bus because its weight SRAM alone is 32 KB, four times the
+ * whole 8 KB Tier-2 window; and because being a Tier-1 slave means the
+ * JTAG SBA master (s02) can load it directly for free.  Same sys_reset
+ * domain as the other bus-facing blocks; its SRAM contents survive an
+ * ndmreset like IMEM/DMEM do (only its FSM/FIFO/status are reset).
  */
 module riscv_axi_system (
     input  wire clk,
@@ -221,6 +234,21 @@ module riscv_axi_system (
     wire        m02_rvalid,  m02_rready;
 
     // ──────────────────────────────────────────────────────────────────────
+    // m03  crossbar ↔ mac_accel (Phase 4)
+    // ──────────────────────────────────────────────────────────────────────
+    wire [31:0] m03_awaddr, m03_araddr, m03_wdata, m03_rdata;
+    wire [3:0]  m03_wstrb;
+    wire [2:0]  m03_awprot, m03_arprot;
+    wire        m03_awvalid, m03_awready;
+    wire        m03_wvalid,  m03_wready;
+    wire [1:0]  m03_bresp;
+    wire        m03_bvalid,  m03_bready;
+    wire        m03_arvalid, m03_arready;
+    wire [1:0]  m03_rresp;
+    wire        m03_rvalid,  m03_rready;
+    wire        mac_irq /* verilator public */;   // DONE & IRQ_EN; not routed to the 1-source PLIC yet
+
+    // ──────────────────────────────────────────────────────────────────────
     // Tier 2 — p_m00 (UART), p_m01 (PLIC)
     // ──────────────────────────────────────────────────────────────────────
     wire [31:0] p_m00_awaddr, p_m00_araddr, p_m00_wdata, p_m00_rdata;
@@ -369,8 +397,8 @@ module riscv_axi_system (
         .m_axil_rready      (s02_rready)
     );
 
-    // ── Tier 1: 3×3 AXI4-Lite crossbar (memory domain) ─────────────────────
-    axil_crossbar_wrap_3x3 #(
+    // ── Tier 1: 3×4 AXI4-Lite crossbar (memory domain) ─────────────────────
+    axil_crossbar_wrap_3x4 #(
         .DATA_WIDTH       (32),
         .ADDR_WIDTH       (32),
         .M_REGIONS        (1),
@@ -383,7 +411,10 @@ module riscv_axi_system (
         // m02 = peripheral-bridge window: 0x1000_0000, big enough to cover
         // both Tier-2 slaves (UART @ +0x0, PLIC @ +0x1000)
         .M02_BASE_ADDR    (32'h1000_0000),
-        .M02_ADDR_WIDTH   (32'd13)
+        .M02_ADDR_WIDTH   (32'd13),
+        // m03 = MAC accelerator: 0x2000_0000, 64 KB (2^16 B) — see mac_accel.v
+        .M03_BASE_ADDR    (32'h2000_0000),
+        .M03_ADDR_WIDTH   (32'd16)
     ) xbar (
         .clk  (clk),
         .rst  (sys_reset),
@@ -512,7 +543,28 @@ module riscv_axi_system (
         .m02_axil_rdata   (m02_rdata),
         .m02_axil_rresp   (m02_rresp),
         .m02_axil_rvalid  (m02_rvalid),
-        .m02_axil_rready  (m02_rready)
+        .m02_axil_rready  (m02_rready),
+
+        // m03 — mac_accel
+        .m03_axil_awaddr  (m03_awaddr),
+        .m03_axil_awprot  (m03_awprot),
+        .m03_axil_awvalid (m03_awvalid),
+        .m03_axil_awready (m03_awready),
+        .m03_axil_wdata   (m03_wdata),
+        .m03_axil_wstrb   (m03_wstrb),
+        .m03_axil_wvalid  (m03_wvalid),
+        .m03_axil_wready  (m03_wready),
+        .m03_axil_bresp   (m03_bresp),
+        .m03_axil_bvalid  (m03_bvalid),
+        .m03_axil_bready  (m03_bready),
+        .m03_axil_araddr  (m03_araddr),
+        .m03_axil_arprot  (m03_arprot),
+        .m03_axil_arvalid (m03_arvalid),
+        .m03_axil_arready (m03_arready),
+        .m03_axil_rdata   (m03_rdata),
+        .m03_axil_rresp   (m03_rresp),
+        .m03_axil_rvalid  (m03_rvalid),
+        .m03_axil_rready  (m03_rready)
     );
 
     // ── IMEM — 64 KB instruction RAM (m00) ────────────────────────────────
@@ -718,6 +770,41 @@ module riscv_axi_system (
         .intr_src_1        (uart_irq),
         .irq_o             (plic_irq),
         .isr_vector_addr_o (plic_isr_vector_addr)
+    );
+
+    // ── MAC accelerator — AXI4-Lite slave (Tier 1, m03) ────────────────────
+    // m03_axil_a{w,r}addr[15:0] is the intra-window offset (upper bits
+    // encode 0x2000, which the accelerator decodes on addr[15:12] only).
+    mac_accel #(
+        .ROWS       (8),
+        .COLS       (8),
+        .DW         (8),
+        .ACC_W      (32),
+        .ADDR_WIDTH (16),
+        .DATA_WIDTH (32)
+    ) mac0 (
+        .clk            (clk),
+        .rst            (sys_reset),
+        .s_axil_awaddr  (m03_awaddr[15:0]),
+        .s_axil_awprot  (m03_awprot),
+        .s_axil_awvalid (m03_awvalid),
+        .s_axil_awready (m03_awready),
+        .s_axil_wdata   (m03_wdata),
+        .s_axil_wstrb   (m03_wstrb),
+        .s_axil_wvalid  (m03_wvalid),
+        .s_axil_wready  (m03_wready),
+        .s_axil_bresp   (m03_bresp),
+        .s_axil_bvalid  (m03_bvalid),
+        .s_axil_bready  (m03_bready),
+        .s_axil_araddr  (m03_araddr[15:0]),
+        .s_axil_arprot  (m03_arprot),
+        .s_axil_arvalid (m03_arvalid),
+        .s_axil_arready (m03_arready),
+        .s_axil_rdata   (m03_rdata),
+        .s_axil_rresp   (m03_rresp),
+        .s_axil_rvalid  (m03_rvalid),
+        .s_axil_rready  (m03_rready),
+        .irq_o          (mac_irq)
     );
 
 endmodule
